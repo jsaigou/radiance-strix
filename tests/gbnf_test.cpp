@@ -540,13 +540,6 @@ void report(const char* what, const Tally& t) {
 
 /* ================================================================== grammars */
 
-std::string slurp(const std::string& p) {
-    std::ifstream f(p, std::ios::binary);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
 std::string fixture(const char* name) {
     return std::string(RAD_GBNF_TEST_DATA) + "/" + name;
 }
@@ -588,7 +581,7 @@ std::vector<std::pair<std::string, std::string>> template_grammars() {
     const ojson messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } });
     for (const TemplateCase& tc : kTemplates) {
         ChatTemplate ct;
-        if (ct.load(slurp(fixture(tc.file)), tc.bos, tc.eos) < 0) continue;
+        if (ct.load(read_file(fixture(tc.file)), tc.bos, tc.eos) < 0) continue;
         for (int par = 0; par < 2; ++par) {
             for (const char* choice : { "auto", "required" }) {
                 ChatOptions opt;
@@ -957,7 +950,7 @@ TEST(gbnf_a_property_no_value_satisfies_is_a_key_never_written) {
     int built = 0;
     for (const TemplateCase& tc : kTemplates) {
         ChatTemplate ct;
-        REQUIRE(ct.load(slurp(fixture(tc.file)), tc.bos, tc.eos) >= 0);
+        REQUIRE(ct.load(read_file(fixture(tc.file)), tc.bos, tc.eos) >= 0);
         for (int par = 0; par < 2; ++par) {
             ChatOptions opt;
             opt.tool_choice = "auto";
@@ -1025,13 +1018,13 @@ TEST(gbnf_a_not_of_every_json_type_is_never_too) {
  * grammar it writes must compile, as admission requires. */
 TEST(gbnf_oh_my_pi_tools_build_and_compile_under_every_template) {
     auto bv = bpe_like(31, 3000);
-    const ojson tools = ojson::parse(slurp(fixture("../chat/oh-my-pi-18.6.0-tools.json")));
+    const ojson tools = ojson::parse(read_file(fixture("../chat/oh-my-pi-18.6.0-tools.json")));
     REQUIRE(tools.is_array() && tools.size() == 11);
     const ojson messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } });
     int built = 0;
     for (const TemplateCase& tc : kTemplates) {
         ChatTemplate ct;
-        REQUIRE(ct.load(slurp(fixture(tc.file)), tc.bos, tc.eos) >= 0);
+        REQUIRE(ct.load(read_file(fixture(tc.file)), tc.bos, tc.eos) >= 0);
         for (int par = 0; par < 2; ++par) {
             ChatOptions opt;
             opt.tool_choice = "auto";
@@ -1351,7 +1344,7 @@ TEST(gbnf_a_length_bound_past_two_thousand_is_held_exactly) {
     int compiled = 0, carried = 0;
     for (const TemplateCase& tc : kTemplates) {
         ChatTemplate ct;
-        REQUIRE(ct.load(slurp(fixture(tc.file)), tc.bos, tc.eos) >= 0);
+        REQUIRE(ct.load(read_file(fixture(tc.file)), tc.bos, tc.eos) >= 0);
         for (int par = 0; par < 2; ++par) {
             for (const char* choice : { "auto", "required" }) {
                 ChatOptions opt;
@@ -1479,7 +1472,7 @@ TEST(gbnf_bounds_over_one_operand_share_their_links) {
 TEST(gbnf_rule_copies_share_one_plan) {
     auto bv = bpe_like(41, 1500);
     ChatTemplate ct;
-    REQUIRE(ct.load(slurp(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
     std::vector<size_t> dense;
     for (int n_tools : { 3, 30 }) {
         ojson tools = ojson::array();
@@ -1577,7 +1570,7 @@ TEST(gbnf_a_held_program_is_found_whatever_was_compiled_since) {
 TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(slurp(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
@@ -1638,7 +1631,7 @@ TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
 TEST(perf_gbnf_mask_latency_stays_within_budget) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(slurp(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
@@ -1819,8 +1812,8 @@ TEST(json_schema_grammars_admit_exactly_their_instances) {
      * integers), so {"type":"number","minimum":0.5} admits -1. Refusing such schemas would refuse
      * common structured-output requests; it is reported rather than pinned here. */
     if (schema_admits(bv->v, R"({"type":"number","minimum":0.5})", "-1"))
-        fprintf(stderr, "    SKIP number bounds: the converter does not enforce minimum/maximum "
-                        "on \"number\"\n");
+        fprintf(stderr, "    known gap, number bounds: the converter does not enforce "
+                        "minimum/maximum on \"number\"\n");
     for (const char* schema : { R"({"type":"string","pattern":"^a|b"})",
                                 R"({"type":"string","pattern":"a|b$"})",
                                 R"({"type":"string","pattern":"^[a\\S]$"})",
@@ -1913,6 +1906,114 @@ TEST(json_schema_walks_write_only_valid_instances) {
         if (!ok) fprintf(stderr, "    seed %llu wrote %s\n", (unsigned long long)seed, show_piece(text).c_str());
     }
     CHECK(finished > 60);
+}
+
+TEST(gbnf_lazy_trigger_word_and_token_activation_and_rollback) {
+    auto bv = bpe_like(61, 800);
+    REQUIRE(bv != nullptr);
+    const std::string gbnf = "root ::= \"<call>\" \"ok\"\n";
+
+    /* lazy=true with no trigger words and no trigger tokens is refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        CHECK_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, {}, {}, &g, &err), RAD_E_INVAL);
+    }
+
+    /* lazy=true with trigger_words: prose stays awaiting trigger, split trigger activates it,
+     * and rollback restores awaiting_trigger(). */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, { "<call>" }, {}, &g, &err),
+                   RAD_OK);
+        CHECK(g->awaiting_trigger());
+
+        const int32_t tok_z = bv->by_piece.at("z");
+        const int32_t tok_o = bv->by_piece.at("o");
+        const int32_t tok_k = bv->by_piece.at("k");
+        const int32_t tok_lt = bv->by_piece.at("<");
+
+        /* While awaiting trigger, arbitrary tokens are admitted. */
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_z));
+
+        /* Accepting prose keeps awaiting_trigger() true. */
+        CHECK_OK(g->accept_token(tok_z));
+        CHECK(g->awaiting_trigger());
+
+        /* Push state, feed "<call>" byte by byte, verify trigger fires and grammar enforces "ok". */
+        g->push_state();
+        for (char ch : std::string("<call>")) {
+            const int32_t tid = bv->by_piece.at(std::string(1, ch));
+            CHECK_OK(g->accept_token(tid));
+        }
+        CHECK(!g->awaiting_trigger());
+        m.assign(m.size(), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_o));
+        CHECK(!has(m, tok_z));
+
+        /* Rollback restores awaiting_trigger(). */
+        g->rollback();
+        CHECK(g->awaiting_trigger());
+        m.assign(m.size(), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_z));
+        CHECK(has(m, tok_lt));
+
+        /* Re-trigger and finish "ok". */
+        for (char ch : std::string("<call>"))
+            CHECK_OK(g->accept_token(bv->by_piece.at(std::string(1, ch))));
+        CHECK(!g->awaiting_trigger());
+        CHECK_OK(g->accept_token(tok_o));
+        CHECK_OK(g->accept_token(tok_k));
+        CHECK(g->complete());
+    }
+
+    /* lazy=true with trigger_tokens activates on that token id. */
+    {
+        const int32_t trig = bv->by_piece.at("!");
+        const int32_t tok_o = bv->by_piece.at("o");
+        const int32_t tok_z = bv->by_piece.at("z");
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        REQUIRE_EQ(GbnfGrammar::create("root ::= \"!\" \"ok\"\n", "root", &bv->v, true, {},
+                                       { trig }, &g, &err),
+                   RAD_OK);
+        CHECK(g->awaiting_trigger());
+        CHECK_OK(g->accept_token(tok_z));
+        CHECK(g->awaiting_trigger());
+        CHECK_OK(g->accept_token(trig));
+        CHECK(!g->awaiting_trigger());
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, tok_o));
+        CHECK(!has(m, tok_z));
+    }
+}
+
+TEST(gbnf_refuses_malformed_syntax_and_left_recursion) {
+    auto bv = bpe_like(61, 800);
+    REQUIRE(bv != nullptr);
+    const struct { const char* gbnf; int want; } cases[] = {
+        { "root ::= root \"a\" | \"b\"\n", RAD_E_UNSUPPORTED },
+        { "root ::= a\na ::= b \"x\"\nb ::= a | \"y\"\n", RAD_E_UNSUPPORTED },
+        { "other ::= \"a\"\n", RAD_E_NOTFOUND },
+        { "root ::= missing\n", RAD_E_FORMAT },
+        { "root ::= \"unterminated\n", RAD_E_FORMAT },
+        { "root ::= [a-z\n", RAD_E_FORMAT },
+        { "", RAD_E_FORMAT },
+    };
+    for (const auto& c : cases) {
+        std::unique_ptr<GbnfGrammar> g;
+        std::string err;
+        const int rc = GbnfGrammar::create(c.gbnf, "root", &bv->v, false, {}, {}, &g, &err);
+        CHECK(rc < 0);
+        CHECK(!err.empty());
+        if (c.want == RAD_E_UNSUPPORTED || c.want == RAD_E_NOTFOUND) CHECK_EQ(rc, c.want);
+    }
 }
 
 RAD_TEST_MAIN()

@@ -27,7 +27,7 @@
 
 #include "r4d.h"
 #include "r4d_keyed.h"
-#include "r4d_fp8_args.h"
+#include "r4d_quant_args.h"
 #include "r4d_emit.h"
 #include "r4d_chain.h"
 #include "r4d_fp8_wmma.h"
@@ -40,7 +40,77 @@
 #include <mutex>
 #include <type_traits>
 
+enum { R4D_FP8_BLOCK = R4D_I8_GROUP };
+extern "C" int r4d_gemm_fp8a8_block(void);
+
 namespace {
+
+enum { FP8_OPS_BLOCK_SCALE = 0, FP8_OPS_ROW_SCALE = 1 };
+
+struct Fp8Ops {
+    const RadTensor *a, *ascale, *b, *bscale, *y;
+    long long M, N, K, nkb;
+    long long group;
+    long a_ld, sa_ld, w_ld, sw_ld;
+};
+
+static inline int fp8_ops(const RadArgs* a, Fp8Ops* g, int want_ascale,
+                          int wscale = FP8_OPS_BLOCK_SCALE) {
+    std::memset(g, 0, sizeof(*g));
+    if (r4d_geti_or(a, "pb1", 0) > 0 || r4d_geti_or(a, "pb2", 0) > 0) return R4D_NO(RAD_E_UNSUPPORTED);
+    g->a      = r4d_opt(a, F_A);
+    g->ascale = r4d_opt(a, F_ASCALE);
+    g->b      = r4d_opt(a, F_B);
+    g->bscale = r4d_opt(a, F_BSCALE);
+    g->y      = r4d_opt(a, F_Y);
+    if (!g->a || !g->b || !g->bscale || !g->y) return R4D_NO(RAD_E_INVAL);
+    if (want_ascale && !g->ascale) return R4D_NO(RAD_E_INVAL);
+
+    if (g->b->rank != 2 || g->bscale->rank != 2) return R4D_NO(RAD_E_SHAPE);
+    if (g->y->rank < 2) return R4D_NO(RAD_E_SHAPE);
+    g->M = g->y->shape[0];
+    if (g->M < 1 || r4d_numel(g->y) % g->M) return R4D_NO(RAD_E_SHAPE);
+    g->N = r4d_numel(g->y) / g->M;
+    g->K = g->b->shape[1];
+    if (g->b->shape[0] != g->N) return R4D_NO(RAD_E_SHAPE);
+    if (g->N < 1 || g->K < 1) return R4D_NO(RAD_E_SHAPE);
+
+    const long long blk = r4d_gemm_fp8a8_block();
+    if (blk != R4D_FP8_BLOCK) return R4D_NO(RAD_E_SHAPE);
+    g->group = wscale == FP8_OPS_ROW_SCALE ? r4d_geti_or(a, "group", blk) : blk;
+    if (g->group != blk && g->group != R4D_I8_GROUP_WIDE) return R4D_NO(RAD_E_SHAPE);
+    if (g->group != blk && g->K % g->group) return R4D_NO(RAD_E_SHAPE);
+    g->nkb = (g->K + g->group - 1) / g->group;
+    const bool two = wscale == FP8_OPS_ROW_SCALE && g->bscale->shape[0] == g->N &&
+                     g->bscale->shape[1] == g->K;
+    if (!two) {
+        if (g->bscale->shape[0] != (wscale == FP8_OPS_ROW_SCALE ? g->N : (g->N + blk - 1) / blk))
+            return R4D_NO(RAD_E_SHAPE);
+        if (g->bscale->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
+    }
+
+    const long long wp = r4d_row_pitch(g->b), sp = two ? g->nkb : r4d_row_pitch(g->bscale);
+    const long long yp = r4d_row_pitch(g->y);
+    if (wp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
+    if (yp != g->N) return R4D_NO(RAD_E_STRIDE);
+    g->w_ld = wp;
+    g->sw_ld = sp;
+
+    if (g->a->rank < 2) return R4D_NO(RAD_E_SHAPE);
+    if (g->a->shape[0] != g->M || r4d_numel(g->a) != g->M * g->K) return R4D_NO(RAD_E_SHAPE);
+    const long long ap = r4d_row_pitch(g->a);
+    if (ap < 0) return R4D_NO(RAD_E_STRIDE);
+    g->a_ld = ap;
+    if (g->ascale) {
+        if (g->ascale->rank != 2) return R4D_NO(RAD_E_SHAPE);
+        if (g->ascale->shape[0] != g->M || g->ascale->shape[1] != g->nkb) return R4D_NO(RAD_E_SHAPE);
+        const long long asp = r4d_row_pitch(g->ascale);
+        if (asp < 0) return R4D_NO(RAD_E_STRIDE);
+        g->sa_ld = asp;
+    }
+    if (!r4d_aligned(g->a->data, 16) || !r4d_aligned(g->b->data, 16)) return R4D_NO(RAD_E_ALIGN);
+    return RAD_OK;
+}
 
 using namespace r4d_fp8;
 
@@ -57,7 +127,355 @@ constexpr uint32_t kBlock = 128;
 constexpr uint32_t kFKNarrow = 256;
 
 // ---- the prefill tile: its geometry and body (shared with the IQR tile) ------------------------
-#include "r4d_gemm_8a8_prefill.h"
+// r4d_gemm_8a8_prefill.h -- the int8 and fp8 prefill tile's body (gemm_8a8_prefill_body), shared
+// by r4d_gemm_fp8a8.hip's tiles and r4d_gemm_iqr.hip's, which decodes its weight in the body's
+// `begin` hook. Included inside an anonymous namespace after the includer's kWave (32) and kBlock
+// (128), with r4d_fp8_wmma.h's names in scope.
+
+// ---- the prefill tile's geometry ---------------------------------------------------------------
+//
+// A block owns 128 weight rows x 128 activation rows: eight waves as kPWW (weight) x kPWA
+// (activation), each wave kPTW weight tiles x kPTA activation tiles of 16 x 16. Eight accumulator
+// tiles a wave is a hard cap: each is two f32 sets (`raw` and `out`), so more spills. The staged K
+// tile is kPFK bytes, two per 128-column scale block. See gemm_8a8_prefill_kernel for the layout
+// and what was measured.
+constexpr uint32_t kPTW = 2, kPTA = 4, kPWW = 4, kPWA = 2;
+constexpr uint32_t kPBN = kPWW * kPTW * 16, kPBM = kPWA * kPTA * 16;   // weight x activation rows
+constexpr uint32_t kPWaves = kPWW * kPWA;
+constexpr uint32_t kPFK = 64;
+static_assert(kPBN == kBlock, "a block's weight rows are one scale row");
+// Activation bands per raster group of the prefill tile; see the kernel's grouping.
+constexpr uint32_t kGroupM = 8;
+/* The LDS the body's activation staging holds, which a `begin` hook may borrow. */
+constexpr uint32_t kPrefillLds = 2u * kPBM * (kPFK + 8u);
+
+// ---- the prefill tile ---------------------------------------------------------------------------
+//
+// 128 weight rows x 128 activation rows a block, eight waves as kPWW (weight) x kPWA (activation),
+// a wave kPTW weight tiles x kPTA activation tiles. The weight is the WMMA A operand, read from the
+// fragment-order plane straight into registers: a lane's 32 bytes are its four fragments for 64 k,
+// so a wave's load is one contiguous KiB and the weight never touches LDS. The activation is the B
+// operand, staged through LDS and read by the four waves that share its rows. A lane's accumulator
+// is eight consecutive weight rows of one activation row, so the fold takes one activation scale a
+// lane a tile (and the block's one weight scale), and the store is one 16-byte write.
+//
+// What decides the layout is LDS bandwidth. gfx1201 serves 64 bytes of LDS a clock per CU, loads
+// and stores alike, and issues an fp8 WMMA every 8 clocks per SIMD, so a CU has 256 bytes of LDS
+// per WMMA at the WMMA rate (libr4d/isa/wmmamix.hip). Staging both operands with one activation
+// tile x eight weight tiles a wave moves 288 bytes of fragment reads and 64 of stores per WMMA,
+// which alone caps a loop at ~73% of the WMMA rate (measured with nothing else in it). This layout
+// reads 128 bytes and stores 32 per WMMA, and the weight's 64 bytes come through the vector cache.
+//
+// At the 300 W limit every GEMM shape here is power-bound (sclk 2.1-2.3 GHz against 2.55 for bare
+// WMMA on random operands), so a variant's speed tracks the bytes it moves as much as the
+// instructions it issues. Measured against the both-operands-through-LDS 1x8 tile at the DiT's
+// shapes (M 18648) and LLM prefill shapes (M 300-4096), 160 TFLOP/s at gate_up:
+//   - this layout with the per-row activation scales gathered from global, mul + add fold: +12%;
+//   - the activation scales staged through LDS (`s_as`), one row a thread: +4%. A lane's gather
+//     touched sixteen cachelines a load, more bytes than its weight fragments;
+//   - the fold as one fma instead of a rounded multiply and an add: +4-5%. Not bit-identical to
+//     the separate multiply (rel_l2 ~2e-5 against it, both well inside bf16 output);
+//   - unconditional prefetch (the last tile's prefetch re-reads the last tile, discarded): +1%.
+//     A conditional load joins two paths with different counts and the compiler waits for zero;
+//   - the LDS-only barrier (lds_barrier) instead of __syncthreads: +1%; the latter's release waits
+//     for every outstanding load, the weight prefetch included;
+//   - kGroupM 8 instead of 16: +1-3%; 4 ties 8.
+// Measured and rejected:
+//   - 2 x 4 waves of 4 weight x 2 activation tiles (half the LDS reads, twice the weight bytes
+//     through the vector cache): 3-5% slower;
+//   - 8 x 1 waves (256 x 64 blocks, no weight tile read twice in a block): ties at o and gate_up;
+//   - the weight two tiles ahead: 240 VGPRs and scratch spills, 25-38% slower;
+//   - 12 or 16 waves (192 or 256 activation rows a block, up to a quarter less L2 traffic): ties
+//     to 1% slower, a higher clock at a lower rate per clock;
+//   - four threads an activation row, 16 bytes each (whole 64-byte segments a load): neutral;
+//   - raw buffer loads with 32-bit offsets for both operands: 20% slower;
+//   - s_setprio around the WMMA run: neutral. CU mode (-mcumode): ~10% slower.
+/* RB (I8 only): the weight's scale is one per RB rows and 128 K, as a trellis on libquant's tcq_rb
+ * grid widens (r4d_fp8_layout.cpp; the per-row plane holds the block's one value in each row):
+ * RB 8, a lane's eight accumulator rows, one scale per lane per tile; RB 32, a wave's two tiles,
+ * one scale per wave as the fp8 tile has. The fold is then the fp8 one, one fma per slot: the
+ * int32 accumulator starts each 128-K block at 0x4B400000, so the slot read as an f32 is exactly
+ * 12582912 + sum (|sum| <= 128 * 127 * 127 < 2^22) and needs no conversion. The scales are summed
+ * in `corr` (per lane and tile at RB 8, per lane at RB 32), and 12582912 times them leaves `out`
+ * every kRbFlush blocks and at the store, which keeps the f32 sum within a few bias terms of its
+ * value (6.8e-4 of the output's rms against the exact fold, under bf16's own rounding).
+ *
+ * M = 2048, one rank, the median of 7 interleaved rounds against the fp8 tile at the same clocks:
+ * RB 32 -4..0% (gate_up, down, ssm_inz, o), RB 8 -1..+3%, the per-row int8 tile +15..19%. */
+constexpr int kRbBias = 0x4B400000;
+constexpr float kRbBiasF = 12582912.0f;
+constexpr uint32_t kRbFlush = 8;
+template <int RB>
+__device__ __forceinline__ f8v rb_first() {
+    if constexpr (RB != 0) return __builtin_bit_cast(f8v, (i8v)(kRbBias));
+    else return acc_zero();
+}
+
+/* What the tile does around its K loop besides the GEMM: `begin(bm, bn, lds)` once the block's
+ * bands are known and before any weight load, with the activation's staging LDS (`kPrefillLds`
+ * bytes) free to borrow; `end(bn)` after the block's stores. The int8 and fp8 tiles do nothing; the
+ * IQR tile decodes its weight there (r4d_gemm_iqr.hip). */
+struct PrefillPlain {
+    __device__ void begin(uint32_t, uint32_t, uint8_t*) const {}
+    __device__ void end(uint32_t) const {}
+};
+
+/* ROWF (RB 32): the weight's scale is one f32 a row times one f32 a 128-K block for all rows (an
+ * IQR weight under kRowF32): the block's factor `Cf[kb]` is the fold's wave-uniform scale, as RB
+ * 32's, and each row's `Rs[n]` scales its outputs at the store. */
+/* SB (I8, RB 0): the K extent of one scale on both sides, 128 or IQ8R's 256. A block of SB
+ * columns is SB / kPFK staged tiles; the int32 sums run over all of them before the one fold
+ * (|sum| <= 256 * 127 * 127 < 2^24, exact in the f32 conversion), so at 256 the tile folds half as
+ * often. */
+/* ROWM: the weight and its per-row scales are the container's own bytes, not the fragment-order
+ * plane. A lane's 32 fragment bytes are four 8-byte gathers from one row (r4d_fp8_frag.h), and its
+ * eight scales are eight gathers a row apart. The MMA and the fold are the fragment tile's, so the
+ * bf16 product is that tile's. Vision declares this form (`w_rb` 1): a per-request tower can sit
+ * on the mapped tier, which reads the container where it lies and cannot take a relayout. */
+template <bool I8, int RB, class Pre, bool ROWF = false, uint32_t SB = kBlock, bool ROWM = false>
+__device__ __forceinline__ void gemm_8a8_prefill_body(
+    const uint8_t* __restrict__ A, const float* __restrict__ Sa, const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ Sw, uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
+    uint32_t a_ld, uint32_t sa_ld, uint32_t sw_ld, const Pre& pre,
+    const float* __restrict__ Rs = nullptr, const float* __restrict__ Cf = nullptr,
+    uint32_t w_ld = 0) {
+    static_assert(!ROWM || (I8 && RB == 0 && !ROWF && SB == kBlock),
+                  "the container-form tile is the per-row int8 one");
+    static_assert(!ROWF || RB == 32, "a row's scale and a block's factor fold as RB 32's one scale");
+    static_assert(SB == kBlock || (I8 && RB == 0 && SB == 256u), "a 256 group is the per-row int8 tile's");
+    constexpr uint32_t kTPB = SB / kPFK;   // staged tiles a scale block
+    constexpr uint32_t P = lds_pitch<kPFK>();
+    static_assert(kPBM * 2u == kPWaves * kWave, "two threads stage an activation row");
+    // Double-buffered: one barrier a staged tile, which publishes it.
+    __shared__ __attribute__((aligned(16))) uint8_t s_a[2][kPBM * P];
+    static_assert(sizeof(s_a) == kPrefillLds, "the staging LDS a begin hook may borrow");
+    // The activation scales of the current and the next 128-column block, one per block row.
+    __shared__ float s_as[2][kPBM];
+
+    const uint32_t tid = threadIdx.x, lane = tid % kWave;
+    // Uniform per wave, and through readfirstlane known so, so what derives from it stays scalar.
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+    const uint32_t ww = wave % kPWW, wa = wave / kPWW;
+
+    // The grid runs in groups of kGroupM activation bands. Blocks dispatch in flattened-id order;
+    // with the plain x-fastest grid the activation is read once per 128 weight rows, which halves
+    // the rate once it exceeds the 64 MB MALL. Within a group the bands stay cached across the N
+    // sweep and the weight is read once per group. With kGroupM bands or fewer the plain order is
+    // used and the division skipped.
+    uint32_t bm = blockIdx.x, bn = blockIdx.y;
+    if (gridDim.x > kGroupM) {
+        const uint32_t per = kGroupM * gridDim.y;
+        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+        const uint32_t first = (lin / per) * kGroupM, r = lin % per;
+        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        bm = first + r % gm;
+        bn = r / gm;
+    }
+    const uint32_t m0 = bm * kPBM, n0 = bn * kPBN;
+    const uint32_t ksuper = K / kSuperK, nkb = K / SB;
+    pre.begin(bm, bn, &s_a[0][0]);
+
+    // Staging: two threads a row, 32 bytes each. Rows past M re-read row M-1, and every load is
+    // issued unconditionally (the last tile's prefetch re-reads the last tile), so the loop has no
+    // branch and its waits count exactly; nothing past M is stored.
+    const uint32_t sr = tid / 2u, sc = (tid % 2u) * 32u;
+    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_ld + sc;
+    // Thread t loads the scale of block row t % 128; both threads of a row write the same value.
+    const float* const ssrc = Sa + (size_t)min(m0 + tid % kPBM, M - 1u) * sa_ld;
+    // This wave's weight tiles, kTileBytes a 64-k supertile, `ksuper` supertiles a tile row.
+    const uint32_t wt0 = n0 / 16u + ww * kPTW;
+    const uint8_t* const wsrc = ROWM ? nullptr
+                                     : W + (size_t)wt0 * ksuper * kTileBytes + lane * kLaneBytes;
+    const uint32_t wpitch = w_ld ? w_ld : K;
+    /* Lane l's 32 fragment bytes of tile i at k0: four 8-byte pieces of row (l & 15), at
+     * k0 + (l>>4)*8 + 16t. The same bytes frag_src names, so the MMA sees the fragment tile's A. */
+    auto row_stage = [&](uint32_t tile_i, uint32_t k0) -> Stage8 {
+        const uint32_t row = n0 + (ww * kPTW + tile_i) * 16u + (lane & 15u);
+        const uint8_t* src = W + (size_t)row * wpitch + k0 + (lane >> 4) * 8u;
+        uint2 fr[4];
+#pragma unroll
+        for (uint32_t t = 0; t < 4; ++t) fr[t] = *(const uint2*)(src + t * 16u);
+        Stage8 s;
+        s.v = make_uint4(fr[0].x, fr[0].y, fr[1].x, fr[1].y);
+        s.w = make_uint4(fr[2].x, fr[2].y, fr[3].x, fr[3].y);
+        return s;
+    };
+    // Activation rows this wave reads from the staged tile, and the lane's column in each.
+    const uint32_t arow = wa * kPTA * 16u;
+
+    static_assert(!RB || I8, "RB is the int8 tile's");
+    static_assert(RB == 0 || RB == 8 || RB == 32, "a weight scale per 8 or 32 rows");
+    static_assert(RB != 32 || kPTW * 16 == 32, "RB 32 is a wave's rows");
+    constexpr uint32_t kCI = RB == 8 ? kPTW : 1u;   // corr's tiles: one per tile, or the wave's
+    f8v raw[kPTW][kPTA], out[kPTW][kPTA];
+    float corr[kCI][kPTA];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            out[i][j] = acc_zero();
+            if constexpr (RB != 0) raw[i][j] = acc_zero();
+        }
+#pragma unroll
+    for (uint32_t i = 0; i < kCI; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) corr[i][j] = 0.0f;
+
+    Stage8 pa = stage8_load(asrc, true);
+    Stage8 w0[kPTW], w1[kPTW];
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+        w0[i] = ROWM ? row_stage(i, 0u) : stage8_load(wsrc + (size_t)i * ksuper * kTileBytes, true);
+    s_as[0][tid % kPBM] = ssrc[0];
+    float scn = ssrc[min(1u, nkb - 1u)];
+
+    /* One staged K tile, the first or second half of scale block `kb`: publish the activation
+     * tile (and in the second half the next block's scales), issue the next tile's loads, then four
+     * k steps from `cur`. The first k step of a block starts from a zero accumulator, so `raw` needs
+     * no clearing after the fold. */
+    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        stage8_store<kPFK>(s_a[half % 2u], sr, sc, pa);
+        if (half == kTPB - 1u) s_as[(kb + 1u) % 2u][tid % kPBM] = scn;
+        lds_barrier();
+        const uint32_t c1 = min(kb * SB + (half + 1u) * kPFK, K - kPFK);
+        pa = stage8_load(asrc + c1, true);
+#pragma unroll
+        for (uint32_t i = 0; i < kPTW; ++i)
+            nxt[i] = ROWM ? row_stage(i, c1)
+                          : stage8_load(wsrc + ((size_t)i * ksuper + c1 / kSuperK) * kTileBytes, true);
+        if (half == kTPB - 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
+#pragma unroll
+        for (uint32_t ks = 0; ks < kPFK / kK; ++ks) {
+            i2v bf[kPTA];
+#pragma unroll
+            for (uint32_t j = 0; j < kPTA; ++j) bf[j] = frag<kPFK>(s_a[half % 2u], arow + j * 16u, ks * kK, lane);
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                for (uint32_t j = 0; j < kPTA; ++j)
+                    raw[i][j] = mma8<I8>(af, bf[j],
+                                         (half == 0u && ks == 0u) ? rb_first<RB>() : raw[i][j]);
+            }
+        }
+    };
+
+    for (uint32_t kb = 0; kb < nkb; ++kb) {
+        // The weight's scales for this block, read ahead of the two tiles that hide them: one bf16
+        // for the block's 128 rows, or with I8 one per row, a lane's eight rows of a tile adjacent
+        // in the tile-major [N/16][K/128][16] plane.
+        float ws = 0.0f;
+        uint4 w8[I8 && !RB ? kPTW : 1u];
+        float wb[RB == 8 ? kPTW : 1u];
+        if constexpr (ROWF) {
+            ws = Cf[kb];
+        } else if constexpr (RB == 32) {
+            /* the wave's 32 rows hold one value: the first's, a wave-uniform load */
+            ws = bscale(Sw[((size_t)wt0 * nkb + kb) * 16u]);
+        } else if constexpr (RB == 8) {
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i)
+                wb[i] = bscale(Sw[((size_t)(wt0 + i) * nkb + kb) * 16u + (lane >> 4) * 8u]);
+        } else if constexpr (I8) {
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                if constexpr (ROWM) {
+                    /* Eight bf16 scales, one a row, packed as the tile-major uint4 the fold reads. */
+                    const uint32_t row0 = n0 + (ww * kPTW + i) * 16u + (lane >> 4) * 8u;
+                    uint32_t pack[4];
+#pragma unroll
+                    for (uint32_t t = 0; t < 4; ++t) {
+                        const uint16_t s0 = Sw[(size_t)(row0 + 2u * t) * sw_ld + kb];
+                        const uint16_t s1 = Sw[(size_t)(row0 + 2u * t + 1u) * sw_ld + kb];
+                        pack[t] = (uint32_t)s0 | ((uint32_t)s1 << 16);
+                    }
+                    w8[i] = make_uint4(pack[0], pack[1], pack[2], pack[3]);
+                } else {
+                    w8[i] = *(const uint4*)(Sw + ((size_t)(wt0 + i) * nkb + kb) * 16u +
+                                            (lane >> 4) * 8u);
+                }
+            }
+        } else {
+            ws = bscale(Sw[(size_t)(n0 / kBlock) * sw_ld + kb]);
+        }
+        tile(kb, 0u, w0, w1);
+        tile(kb, 1u, w1, w0);
+        if constexpr (kTPB == 4u) {
+            tile(kb, 2u, w0, w1);
+            tile(kb, 3u, w1, w0);
+        }
+        if constexpr (RB != 0) {
+            if (kb % kRbFlush == 0u && kb) {   // the last kRbFlush blocks' bias, before this fold
+#pragma unroll
+                for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+                    for (uint32_t j = 0; j < kPTA; ++j)
+#pragma unroll
+                        for (uint32_t t = 0; t < 8; ++t)
+                            out[i][j][t] = __builtin_fmaf(-kRbBiasF, corr[RB == 8 ? i : 0][j],
+                                                          out[i][j][t]);
+#pragma unroll
+                for (uint32_t i = 0; i < kCI; ++i)
+#pragma unroll
+                    for (uint32_t j = 0; j < kPTA; ++j) corr[i][j] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            const float as = s_as[kb % 2u][arow + j * 16u + frag_c(lane)];
+            if constexpr (RB == 32) corr[0][j] = __builtin_fmaf(ws, as, corr[0][j]);
+#pragma unroll
+            for (uint32_t i = 0; i < kPTW; ++i) {
+                if constexpr (RB != 0) {
+                    const float sb = (RB == 8 ? wb[i] : ws) * as;
+                    if constexpr (RB == 8) corr[i][j] += sb;
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        out[i][j][t] = __builtin_fmaf(raw[i][j][t], sb, out[i][j][t]);
+                    continue;
+                }
+                float s[8];
+                if constexpr (I8) {
+                    const uint32_t d[4] = { w8[i].x, w8[i].y, w8[i].z, w8[i].w };
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        s[t] = as * bscale((uint16_t)(d[t / 2] >> (16 * (t % 2))));
+                } else {
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t) s[t] = ws * as;
+                }
+#pragma unroll
+                for (uint32_t t = 0; t < 8; ++t)
+                    out[i][j][t] = __builtin_fmaf(acc_val<I8>(raw[i][j][t]), s[t], out[i][j][t]);
+            }
+        }
+    }
+
+    // D is [weight row][activation row]: eight consecutive columns of one C row a lane a tile.
+#pragma unroll
+    for (uint32_t i = 0; i < kPTW; ++i)
+#pragma unroll
+        for (uint32_t j = 0; j < kPTA; ++j) {
+            const uint32_t m = m0 + arow + j * 16u + frag_c(lane);
+            const uint32_t n = n0 + (ww * kPTW + i) * 16u + acc_row(lane, 0);
+            if (m < M) {
+                f8v v = out[i][j];
+                if constexpr (RB != 0)
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t)
+                        v[t] = __builtin_fmaf(-kRbBiasF, corr[RB == 8 ? i : 0][j], v[t]);
+                if constexpr (ROWF)
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t) v[t] *= Rs[n + t];
+                /* Packed in whole registers (bf16x2_rne, f32_to_bf16's bits). */
+                *(uint4*)(C + (size_t)m * N + n) =
+                    make_uint4(bf16x2_rne(v[0], v[1]), bf16x2_rne(v[2], v[3]),
+                               bf16x2_rne(v[4], v[5]), bf16x2_rne(v[6], v[7]));
+            }
+        }
+    pre.end(bn);
+}
+
 
 // Blocks the split aims for. A fixed tuning default, not derived from the CU count: `ksplit` sets
 // the order K partials are summed in, so deriving it would make output depend on the card.
@@ -549,7 +967,7 @@ __device__ __forceinline__ void gemm_fp8a8_body(
      * eight slots are eight consecutive addresses in one 16-byte piece; one store instead of eight
      * removes the epilogue's M-proportional cost. Bit-identical. Requires `rows` % 8 == 0 for
      * 16-byte alignment (`r` is already a multiple of 8). */
-    const bool vec8 = BIAS ? (c_ld & 7u) == 0u && ((uintptr_t)Y & 15u) == 0u : (rows & 7u) == 0u;
+    const bool vec8 = ((uintptr_t)Y & 15u) == 0u && (BIAS ? (c_ld & 7u) == 0u : (rows & 7u) == 0u);
     /* C's row pitch: N, or the caller's with BIAS. The split-K partial plane (never with BIAS)
      * stays dense at N. */
     const uint32_t cld = BIAS ? c_ld : rows;
@@ -726,153 +1144,6 @@ void r4dchain_gemm_fp8a8(
     r4d_chain_done();
 }
 #undef R4D_F8K_ARGS
-
-// ---- the K-parallel int8 tile: M <= 16 ---------------------------------------------------------
-//
-// The narrow tile walks a wave down all of K, and a weight of few rows fills the card only through
-// split-K: partial planes in global scratch and a finisher behind arrival counters. That holds an
-// int8 GEMM near 18 us at K = 2560 whatever its rows (256 rows: 18.5 us, where the IQR 16-token
-// tile takes 5). Here a block is one 16-row weight tile and its KW waves stride K by scale group
-// (wave w takes groups w, w + KW, ..), as the IQR tile's do: the weight's fragments and the
-// activation's are read straight from global memory, a group's int32 sums fold once with its
-// (row, group) and (token, group) scales, and the waves' partials meet in LDS in ascending wave
-// order. No scratch, no counters and no block barrier in the K loop. A block multiplies its weight
-// tile against NT token tiles of sixteen; token columns past M read token M - 1 and are not stored. The sum order is this tile's own (per wave, then across waves,
-// whatever N and M are), so its output is the product within f32 rounding, not the narrow tile's
-// bytes.
-#define R4D_I8KPAR_PARAMS                                                                      \
-    const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,                           \
-    const int8_t* __restrict__ Bp, const float* __restrict__ Sb, uint16_t* __restrict__ C,     \
-    uint32_t rows, uint32_t cols, uint32_t M, uint32_t b_ld, uint32_t sb_ld
-template <uint32_t KW, uint32_t SB, uint32_t NT>
-__device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS) {
-    constexpr uint32_t kUG = SB / kBlock;   /* 128-K units a scale group */
-    __shared__ float s_red[KW][NT][8 * kWave];
-    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
-    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const uint32_t rt = blockIdx.x, ngrp = cols / SB, nunit = cols / kBlock;
-    const uint32_t ksuper = cols / r4d_fp8::kSuperK;
-    /* Token tile j is tokens 16 j .. 16 j + 15; a column past M reads token M - 1. */
-    const uint32_t col = frag_c(lane);
-    const int8_t* xrow[NT];
-    const float* xsr[NT];
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) {
-        const uint32_t tok = min(j * 16u + col, M - 1u);
-        xrow[j] = Bp + (size_t)tok * b_ld + frag_k0(lane);
-        xsr[j] = Sb + (size_t)tok * sb_ld;
-    }
-    const uint8_t* const arow = Ap + (size_t)rt * ksuper * r4d_fp8::kTileBytes +
-                                (size_t)lane * r4d_fp8::kLaneBytes;
-    /* Unit u of the tile: the weight's two 64-K supertiles, a token tile's eight fragments. */
-    auto aload = [&](uint32_t u, Stage8 (&a)[2]) {
-#pragma unroll
-        for (uint32_t p = 0; p < 2; ++p)
-            a[p] = stage8_load(arow + (size_t)(2u * u + p) * r4d_fp8::kTileBytes, true);
-    };
-    auto bload = [&](uint32_t j, uint32_t u, i2v (&b)[8]) {
-#pragma unroll
-        for (uint32_t ks = 0; ks < 8; ++ks) {
-            const uint2 v = *(const uint2*)(xrow[j] + u * kBlock + ks * kK);
-            b[ks][0] = (int)v.x;
-            b[ks][1] = (int)v.y;
-        }
-    };
-
-    f8v out[NT];
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) out[j] = acc_zero();
-    /* The weight and the first token tile are asked for a unit ahead of their WMMA steps, each
-     * further tile's fragments a tile ahead. */
-    Stage8 ac[2], an[2];
-    i2v bc[8], bn[8], bq[2][8];
-    if (wave < ngrp) {
-        aload(wave * kUG, ac);
-        bload(0u, wave * kUG, bc);
-    }
-    for (uint32_t g = wave; g < ngrp; g += KW) {
-        f8v raw[NT];   /* int32 sums */
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) raw[j] = acc_zero();
-#pragma unroll
-        for (uint32_t h = 0; h < kUG; ++h) {
-            const uint32_t u = g * kUG + h;
-            const uint32_t un = h + 1u < kUG ? u + 1u : (g + KW) * kUG;
-            if (un < nunit) {
-                aload(un, an);
-                bload(0u, un, bn);
-            }
-#pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bc[ks];
-#pragma unroll
-            for (uint32_t j = 0; j < NT; ++j) {
-                if (j + 1u < NT) bload(j + 1u, u, bq[(j + 1u) & 1u]);
-#pragma unroll
-                for (uint32_t ks = 0; ks < kBlock / kK; ++ks)
-                    raw[j] = mma8<true>(frag_of(ac[ks / 4u], ks % 4u), bq[j & 1u][ks], raw[j]);
-            }
-#pragma unroll
-            for (uint32_t p = 0; p < 2; ++p) ac[p] = an[p];
-#pragma unroll
-            for (uint32_t ks = 0; ks < 8; ++ks) bc[ks] = bn[ks];
-        }
-        /* The lane's eight rows' bf16 scales of this group are consecutive in the tile-major
-         * plane: one 16-byte load. */
-        const uint4 q4 = *(const uint4*)(Sa + ((size_t)rt * ngrp + g) * 16u + acc_row(lane, 0));
-        const uint32_t qd[4] = { q4.x, q4.y, q4.z, q4.w };
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const float as = xsr[j][g];
-#pragma unroll
-            for (uint32_t t = 0; t < 4; ++t) {
-                out[j][2 * t] = __builtin_fmaf(acc_val<true>(raw[j][2 * t]),
-                                               __uint_as_float(qd[t] << 16) * as, out[j][2 * t]);
-                out[j][2 * t + 1] = __builtin_fmaf(acc_val<true>(raw[j][2 * t + 1]),
-                                                   __uint_as_float(qd[t] & 0xFFFF0000u) * as,
-                                                   out[j][2 * t + 1]);
-            }
-        }
-    }
-    if constexpr (KW > 1u) {
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) s_red[wave][j][t * kWave + lane] = out[j][t];
-        __syncthreads();
-        if (wave != 0u) return;
-#pragma unroll
-        for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) {
-                float a = 0.0f;
-#pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) a += s_red[w][j][t * kWave + lane];
-                out[j][t] = a;
-            }
-    }
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) {
-        const uint32_t tok = j * 16u + col;
-        if (tok < M)
-            *(uint4*)(C + (size_t)tok * rows + rt * 16u + acc_row(lane, 0)) =
-                make_uint4(bf16x2_rne(out[j][0], out[j][1]), bf16x2_rne(out[j][2], out[j][3]),
-                           bf16x2_rne(out[j][4], out[j][5]), bf16x2_rne(out[j][6], out[j][7]));
-    }
-}
-
-// The kernel around the body, whose waves past the first return after the fold: CH `r4dchain` is
-// the chained form (r4d_chain.h).
-template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
-__global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
-void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
-    gemm_i8_kpar_body<KW, SB, NT>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld);
-    if (CH::on) r4d_chain_done();
-}
-#undef R4D_I8KPAR_PARAMS
-
-// Sum the split-K partials into bf16 C, in fixed z order with no atomics. Latency bound, so eight
-// loads are issued before their adds; the order of the adds is unchanged.
 __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __restrict__ y,
                                      uint32_t n_out, uint32_t ksplit) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -903,28 +1174,6 @@ void gemm_8a8_prefill_kernel(const uint8_t* __restrict__ A, const float* __restr
                                                           sw_ld, PrefillPlain{});
 }
 
-/* The same int8 prefill tile over a row-major weight and row-major per-row scales: the container's
- * bytes, so a vision tower on the mapped tier needs no relayout. `w_ld` is the weight's row pitch
- * in bytes (one byte a code). */
-template <bool I8>
-__global__ __launch_bounds__(kPWaves * kWave) R4D_WAVES(6)
-void gemm_8a8_prefill_row_kernel(const uint8_t* __restrict__ A, const float* __restrict__ Sa,
-                                 const uint8_t* __restrict__ W, const uint16_t* __restrict__ Sw,
-                                 uint16_t* __restrict__ C, uint32_t M, uint32_t K, uint32_t N,
-                                 uint32_t a_ld, uint32_t sa_ld, uint32_t w_ld, uint32_t sw_ld) {
-    gemm_8a8_prefill_body<I8, 0, PrefillPlain, false, kBlock, true>(
-        A, Sa, W, Sw, C, M, K, N, a_ld, sa_ld, sw_ld, PrefillPlain{}, nullptr, nullptr, w_ld);
-}
-
-// The narrow tile's K width is kFKNarrow (256 B); 128 B loses at every wave count (see `kTPR`), and
-// is used only via narrow_fk for a K that 256 does not divide.
-
-// Double-buffering the narrow tile is ~10% slower even where it fits (MW = 2): the tile is short
-// of LDS, not waiting on the barrier.
-
-// The finisher's arrival counters, one per grid.x column (see the finisher). Zeroed once and kept
-// zero by the finisher. If allocation fails, the caller falls back to the separate reduce kernel,
-// which computes the same bytes.
 constexpr uint32_t kMaxCtr = 8192;
 
 /* One counter block per (stream, output), so concurrent launches never share one (sharing would
@@ -1048,17 +1297,6 @@ uint32_t narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck_out,
 }
 
 }  // namespace
-
-/* The narrow tile's grid and split rules and its finisher's counters, for the IQR narrow tile
- * (r4d_gemm_iqr.hip): its split sums each output as this tile's does. */
-uint32_t r4d_8a8_narrow_mw(uint32_t n, uint32_t m) { return narrow_mw(n, m); }
-uint32_t r4d_8a8_narrow_ksplit(uint32_t N, uint32_t K, uint32_t M, uint32_t* ck, uint32_t target) {
-    return narrow_ksplit(N, K, M, ck, false, target);
-}
-unsigned int* r4d_8a8_split_ctr(RadStream s, const void* out) { return split_ctr(s, out); }
-
-// ================================================================== the entry points
-
 extern "C" int r4d_gemm_fp8a8_block(void)          { return (int)kBlock; }
 static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
                                   int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
@@ -1077,10 +1315,6 @@ extern "C" int r4d_gemm_fp8a8_nt_m16_max_m(void)   { return 64; }
 
 /* See r4d.h. Only instantiated wave counts are accepted; anything else clears the override rather
  * than falling through to the dispatch's last arm. */
-extern "C" void r4d_gemm_i8a8_pin_split_waves(int waves) {
-    g_split_waves_force.store(waves > 0 ? (uint32_t)waves : 0u, std::memory_order_relaxed);
-}
-
 extern "C" void r4d_gemm_fp8a8_pin_mw(int mw) {
     const uint32_t v = (mw == 1 || mw == 2 || mw == 4 || mw == 8 || mw == 16) ? (uint32_t)mw : 0u;
     g_mw_force.store(v, std::memory_order_relaxed);
@@ -1154,37 +1388,7 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
      * rows and up keeps the narrow tile. Never slower elsewhere. A call under
      * r4d_gemm_i8a8_pin_split_waves keeps the narrow tile too: the pin asks for the narrow
      * tile's split, whose bytes the IQR narrow tile is compared with. */
-    const bool split_pinned = g_split_waves_force.load(std::memory_order_relaxed) != 0u;
-    if (i8 && !split_pinned && M <= 64 && (M <= 48 || N < 8192) &&
-        ((uintptr_t)c & 15u) == 0u) {
-        const uint32_t ngrp = (uint32_t)(K / grp);
-        const uint32_t knt = ((uint32_t)M + 15u) / 16u;
-        const dim3 kgrid((uint32_t)N / 16u);
-#define R4D_I8K_E(kw_, sb_, nt_, ch_)                                                          \
-        emit_rc = R4D_EMIT(stream, (gemm_i8_kpar_kernel<kw_, sb_, nt_, ch_>), kgrid,          \
-                           dim3(kw_ * kWave), 0, (const uint8_t*)wq, (const uint16_t*)ws,      \
-                           (const int8_t*)a, (const float*)ascale, (uint16_t*)c, (uint32_t)N,  \
-                           (uint32_t)K, (uint32_t)M, (uint32_t)a_ld, (uint32_t)sa_ld)
-#define R4D_I8K(kw_, sb_, nt_)                                                                 \
-        do { if (chain) R4D_I8K_E(kw_, sb_, nt_, r4dchain);                                    \
-             else       R4D_I8K_E(kw_, sb_, nt_, R4dUnchained); } while (0)
-#define R4D_I8K_NT(kw_, sb_)                                                                   \
-        do { if (knt == 1u)      R4D_I8K(kw_, sb_, 1u);                                        \
-             else if (knt == 2u) R4D_I8K(kw_, sb_, 2u);                                        \
-             else if (knt == 3u) R4D_I8K(kw_, sb_, 3u);                                        \
-             else                R4D_I8K(kw_, sb_, 4u); } while (0)
-#define R4D_I8K_KW(sb_)                                                                        \
-        do { if (ngrp >= 4u)      R4D_I8K_NT(4u, sb_);                                         \
-             else if (ngrp >= 2u) R4D_I8K_NT(2u, sb_);                                         \
-             else                 R4D_I8K_NT(1u, sb_); } while (0)
-        if (i8 == 2) R4D_I8K_KW(256u); else R4D_I8K_KW(128u);
-#undef R4D_I8K_KW
-#undef R4D_I8K_NT
-#undef R4D_I8K
-#undef R4D_I8K_E
-        if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
-        return 0;
-    }
+    if (i8) return -4;
 
     const uint32_t mw = narrow_mw((uint32_t)N, (uint32_t)M);
     const uint32_t fm = mw * 16u;   // the narrow tile is one M tile a wave
@@ -1285,7 +1489,6 @@ static int gemm_fp8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
 //
 // The weight is the gate_up plane [2*nout][K], gate first, as the unfused GEMM reads it.
 extern "C" int r4d_gemm_fp8a8_gated_nt_m16_max_m(void) { return 64; }
-
 // The same GEMM for prefill row counts: same operands and layouts, the 128x128 prefill tile
 // (gemm_8a8_prefill_kernel). No split-K: the grid is ceil(M/128) x N/128, hundreds of blocks at any
 // prefill shape.
@@ -1301,36 +1504,6 @@ extern "C" int r4d_gemm_fp8a8_tiled(long a, long ascale, long wq, long ws, long 
 
 // The int8 twins: i8 codes for both operands and a bf16 weight scale per row per 128 K (ws is
 // [N][ceil(K/128)]); otherwise as the fp8 entry points.
-extern "C" int r4d_gemm_i8a8_tiled(long a, long ascale, long wq, long ws, long c,
-                                   int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
-                                   long stream) {
-    return gemm_8a8_tiled<true>(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, w_ld, sw_ld, stream);
-}
-
-// The same with the weight's scale one per 8 rows and 128 K (each row of the plane holding its
-// block's value), folded as the fp8 tile folds (gemm_8a8_prefill_kernel's RB).
-extern "C" int r4d_gemm_i8a8_rb8_tiled(long a, long ascale, long wq, long ws, long c,
-                                       int M, int K, int N, int a_ld, int sa_ld, int w_ld,
-                                       int sw_ld, long stream) {
-    return gemm_8a8_tiled<true, 8>(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, w_ld, sw_ld,
-                                   stream);
-}
-
-// The same at a weight scale per 32 rows, a wave's: the fp8 tile's fold.
-extern "C" int r4d_gemm_i8a8_rb32_tiled(long a, long ascale, long wq, long ws, long c,
-                                        int M, int K, int N, int a_ld, int sa_ld, int w_ld,
-                                        int sw_ld, long stream) {
-    return gemm_8a8_tiled<true, 32>(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, w_ld, sw_ld,
-                                    stream);
-}
-
-extern "C" int r4d_gemm_i8a8_nt_m16(long a, long ascale, long wq, long ws, long c,
-                                    int M, int K, int N, int a_ld, int sa_ld, int w_ld, int sw_ld,
-                                    long scratch, long scratch_bytes, long stream) {
-    return gemm_fp8a8_nt_m16_emit(a, ascale, wq, ws, c, M, K, N, a_ld, sa_ld, w_ld, sw_ld,
-                                  scratch, scratch_bytes, (RadStream)(uintptr_t)stream, true);
-}
-
 template <bool I8, int RB, uint32_t SB>
 static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                           int a_ld, int sa_ld, int w_ld, int sw_ld, long stream) {
@@ -1357,19 +1530,7 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     return rc == RAD_OK && hipGetLastError() == hipSuccess ? 0 : -6;
 }
 
-/* gemm_nt_q_bias's shim: gemm_nt_q's four operands, then the bias and C (oGemmNtQBias in
- * r4d_rows.cpp). Not fp8_ops: C is operand 5 and may be a column slice of a wider buffer, which
- * fp8_ops refuses for the unbiased kernels' dense store. */
-enum { GQB_A = 0, GQB_AS = 1, GQB_B = 2, GQB_BS = 3, GQB_BIAS = 4, GQB_Y = 5 };
-
-/* The gated GEMM's shim. Not fp8_ops: that derives M and N from operand 4, which here is the
- * quantiser's [M, nout] output rather than the GEMM's [M, 2*nout]. Operand indices are
- * `gemm_nt_q_gated`'s (oGemmNtQGated in r4d_rows.cpp). */
-enum { GG_A = 0, GG_AS = 1, GG_B = 2, GG_BS = 3, GG_Q = 4, GG_S = 5, GG_Y = 6 };
-
-/* ---- the int8 twins' shims: the same operands with i8 codes and the weight's scale plane per
- * row, which fp8_ops checks at [N][K/128] when asked (FP8_OPS_ROW_SCALE). */
-extern "C" int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {
+extern "C" int64_t r4d_rad_gemm_fp8a8_m16_scratch(const RadArgs* a) {
     const long long M = r4d_geti_or(a, "M", 0), N = r4d_geti_or(a, "N", 0),
                     K = r4d_geti_or(a, "K", 0), sn = r4d_geti_or(a, "split_n", 0);
     if (M < 1 || N < 1 || K < 1) return 0;
@@ -1377,78 +1538,47 @@ extern "C" int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs* a) {
     return (int64_t)m16_scratch((int)M, (int)K, (int)N, (int)sn);
 }
 
-extern "C" int r4d_rad_gemm_i8a8_m16(const RadArgs* a, RadStream stream) {
+extern "C" int r4d_rad_gemm_fp8a8_m16(const RadArgs* a, RadStream stream) {
     Fp8Ops g;
-    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
+    int rc = fp8_ops(a, &g, 1);
     if (rc != RAD_OK) return rc;
     if (g.M > r4d_gemm_fp8a8_nt_m16_max_m()) return R4D_NO(RAD_E_SHAPE);
-    if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
+    if (g.a->dtype != RAD_F8E4M3 || g.b->dtype != RAD_F8E4M3 ||
+        g.ascale->dtype != RAD_F32 || g.bscale->dtype != RAD_BF16 || g.y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
     const int e = gemm_fp8a8_nt_m16_emit(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
-        (long)(uintptr_t)a->scratch, (long)a->scratch_bytes, stream,
-        g.group == R4D_I8_GROUP_WIDE ? 2 : 1,
+        (long)(uintptr_t)a->scratch, (long)a->scratch_bytes, stream, 0,
         (int)r4d_geti_or(a, "split_n", 0), r4d_geti_or(a, "chain", 0) != 0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
-extern "C" int r4d_rad_gemm_i8a8_tiled(const RadArgs* a, RadStream s) {
+extern "C" int r4d_rad_gemm_fp8a8_tiled(const RadArgs* a, RadStream s) {
     Fp8Ops g;
-    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
+    int rc = fp8_ops(a, &g, 1);
     if (rc != RAD_OK) return rc;
-    if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
-    const int e = g.group == R4D_I8_GROUP_WIDE
-        ? gemm_8a8_tiled<true, 0, 256u>(
-              r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
-              (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
-              (long)(uintptr_t)s)
-        : r4d_gemm_i8a8_tiled(
-        r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
-        (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
-        (long)(uintptr_t)s);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
-}
-
-/* Vision's int8 linear: the prefill tile over container-form weights. `w_rb` 1 is how the
- * architecture names it; the fragment rows do not read the parameter, so they stay the text path. */
-extern "C" int r4d_rad_gemm_i8a8_row(const RadArgs* a, RadStream s) {
-    Fp8Ops g;
-    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
-    if (rc != RAD_OK) return rc;
-    if (g.a->dtype != RAD_I8 || g.b->dtype != RAD_I8 || g.bscale->dtype != RAD_BF16 ||
-        g.ascale->dtype != RAD_F32 || g.y->dtype != RAD_BF16)
+    if (g.a->dtype != RAD_F8E4M3 || g.b->dtype != RAD_F8E4M3 ||
+        g.ascale->dtype != RAD_F32 || g.bscale->dtype != RAD_BF16 || g.y->dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
-    if (r4d_geti_or(a, "w_rb", 0) != 1 || g.group != R4D_FP8_BLOCK) return R4D_NO(RAD_E_SHAPE);
-    if (g.K % (int)kBlock || g.N % (int)kPBN) return R4D_NO(RAD_E_SHAPE);
-    if (((uintptr_t)g.y->data) & 15u) return R4D_NO(RAD_E_ALIGN);
-    const int e = R4D_EMIT(s, (gemm_8a8_prefill_row_kernel<true>),
-                           dim3(((uint32_t)g.M + kPBM - 1) / kPBM, (uint32_t)g.N / kPBN, 1),
-                           dim3(kPWaves * kWave), 0, (const uint8_t*)r4d_addr(g.a),
-                           (const float*)r4d_addr(g.ascale), (const uint8_t*)r4d_addr(g.b),
-                           (const uint16_t*)r4d_addr(g.bscale), (uint16_t*)r4d_addr(g.y),
-                           (uint32_t)g.M, (uint32_t)g.K, (uint32_t)g.N, (uint32_t)g.a_ld,
-                           (uint32_t)g.sa_ld, (uint32_t)g.w_ld, (uint32_t)g.sw_ld);
-    return e == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_SHAPE;
-}
-
-extern "C" int r4d_rad_gemm_i8a8_rb8_tiled(const RadArgs* a, RadStream s) {
-    Fp8Ops g;
-    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
-    if (rc != RAD_OK) return rc;
-    if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
-    const int e = r4d_gemm_i8a8_rb8_tiled(
-        r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
-        (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
-        (long)(uintptr_t)s);
-    return e == 0 ? RAD_OK : RAD_E_SHAPE;
-}
-
-extern "C" int r4d_rad_gemm_i8a8_rb32_tiled(const RadArgs* a, RadStream s) {
-    Fp8Ops g;
-    int rc = fp8_ops(a, &g, 1, FP8_OPS_ROW_SCALE);
-    if (rc != RAD_OK) return rc;
-    if (g.a->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
-    const int e = r4d_gemm_i8a8_rb32_tiled(
+    if (g.N % R4D_FP8_BLOCK != 0) {
+        if (g.N % 16 != 0) return R4D_NO(RAD_E_SHAPE);
+        const long long max_m = r4d_gemm_fp8a8_nt_m16_max_m();
+        for (long long r0 = 0; r0 < g.M; r0 += max_m) {
+            const long long rem = g.M - r0;
+            const int cm = (int)(rem < max_m ? rem : max_m);
+            const int e = gemm_fp8a8_nt_m16_emit(
+                r4d_addr(g.a) + (long)(r0 * g.a_ld),
+                r4d_addr(g.ascale) + (long)(r0 * g.sa_ld * (long long)sizeof(float)),
+                r4d_addr(g.b), r4d_addr(g.bscale),
+                r4d_addr(g.y) + (long)(r0 * g.N * (long long)sizeof(uint16_t)),
+                cm, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
+                0, 0, s, 0, 0, false);
+            if (e != 0) return R4D_NO(RAD_E_SHAPE);
+        }
+        return RAD_OK;
+    }
+    const int e = r4d_gemm_fp8a8_tiled(
         r4d_addr(g.a), r4d_addr(g.ascale), r4d_addr(g.b), r4d_addr(g.bscale), r4d_addr(g.y),
         (int)g.M, (int)g.K, (int)g.N, (int)g.a_ld, (int)g.sa_ld, (int)g.w_ld, (int)g.sw_ld,
         (long)(uintptr_t)s);

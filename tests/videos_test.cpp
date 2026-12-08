@@ -649,7 +649,7 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
     CHECK_EQ((int)g.refs[2].kind, (int)gen::VideoRefMedia::VIDEO_AUDIO);
     CHECK_EQ(g.refs[2].enc_channels, 2);
     CHECK_EQ(g.refs[2].enc_n, (int64_t)850);
-    CHECK_EQ(g.refs[2].enc_samples.size(), (size_t)2 * 850);
+    REQUIRE_EQ(g.refs[2].enc_samples.size(), (size_t)2 * 850);
     CHECK_EQ(g.refs[2].enc_samples[0], g.refs[2].enc_samples[850]);   /* both channels the same tone */
     CHECK_EQ((int)g.refs[3].kind, (int)gen::VideoRefMedia::AUDIO);
     CHECK_EQ(g.refs[3].enc_n, (int64_t)850);
@@ -1091,7 +1091,7 @@ TEST(a_song_guide_rides_reference_media) {
     CHECK_EQ(g.refs[1].frame, 100);
     CHECK_EQ(g.refs[1].enc_channels, 2);
     CHECK_EQ(g.refs[1].enc_n, (int64_t)850);
-    CHECK_EQ(g.refs[1].enc_samples.size(), (size_t)2 * 850);
+    REQUIRE_EQ(g.refs[1].enc_samples.size(), (size_t)2 * 850);
     CHECK_EQ(g.refs[1].enc_samples[0], 0.5f);     /* the left channel */
     CHECK_EQ(g.refs[1].enc_samples[850], 1.5f);   /* the right, its own samples */
     std::vector<int32_t> want;
@@ -1484,6 +1484,42 @@ TEST(a_unipc_model_reports_its_sampler_and_refuses_other_samplers) {
             SKIP("video encoder unavailable");
         CHECK_EQ(str_at(done, "status"), std::string("completed"));
     }
+}
+
+TEST(nonfinite_and_extreme_aspect_ratios_are_refused) {
+    Videos v;
+    for (const char* ar : { "inf:1", "1:inf", "inf:inf", "nan:1", "1e309:1",
+                            "5:1", "0:1", "-16:9", "16:9x" }) {
+        json b = Videos::body();
+        b.erase("size");
+        b["target"] = { { "aspect_ratio", ar } };
+        CHECK_EQ(v.refused(b, 400), std::string("target"));
+    }
+    for (const json& se : { json(0), json(-1), json(256.5), json("abc") }) {
+        json b = Videos::body();
+        b.erase("size");
+        b["target"] = { { "short_edge", se } };
+        CHECK_EQ(v.refused(b, 400), std::string("target"));
+    }
+    CHECK(v.gen.got.empty());
+}
+
+TEST(stop_videos_cancels_inflight_jobs_cleanly_after_delete) {
+    Videos v;
+    v.gen.hold_completion = true;
+    const HttpResponse r1 = v.create(Videos::body());
+    const HttpResponse r2 = v.create(Videos::body());
+    REQUIRE_EQ(r1.status, 200);
+    REQUIRE_EQ(r2.status, 200);
+    const std::string id1 = str_at(json::parse(r1.body), "id");
+    REQUIRE(!id1.empty());
+    CHECK_EQ(v.f->srv->router().call("DELETE", "/v1/videos/" + id1).status, 200);
+
+    /* stop() must cancel all remaining jobs and join cleanly without concurrent join/terminate. */
+    v.f->srv->stop();
+    CHECK_EQ(v.f->srv->in_flight(), 0);
+    std::lock_guard<std::mutex> lk(v.gen.got_m);
+    for (const auto& req : v.gen.got) CHECK(req->ticket->cancel.load());
 }
 
 RAD_TEST_MAIN()

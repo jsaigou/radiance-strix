@@ -144,6 +144,15 @@ struct Page {
 std::mutex                 g_mu;
 std::map<char*, Page>      g_pages;
 std::atomic<uint64_t>      g_file_seq{0};
+
+/* Calls f(base, page, chunk index) for every chunk of every page `owner` holds. g_mu held. */
+template <class F>
+void for_owned_chunks(int owner, F&& f) {
+    for (auto& [base, pg] : g_pages) {
+        if (pg.owner != owner) continue;
+        for (size_t i = 0; i < pg.ch.size(); ++i) f(base, pg, i);
+    }
+}
 /* Containers named by dev_page_file, opened for reading on first use. */
 std::vector<std::string>                  g_files;
 std::vector<std::unique_ptr<DirectFile>>  g_dio;
@@ -227,7 +236,10 @@ int map_dev(Page& pg, char* at, size_t i) {
     const int rc = d->vmem_commit(at, pg.len(i));
     if (rc < 0) return rc;
     if (d->vmem_protect)
-        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) return prc;
+        if (const int prc = d->vmem_protect(at, pg.len(i)); prc < 0) {
+            (void)d->vmem_decommit(at, pg.len(i));
+            return prc;
+        }
     return rc;
 }
 
@@ -1005,16 +1017,35 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
     std::vector<Pick> disk;
     /* Host copies and disk reads write whole chunks; the owner's refill writes its tensors only. */
     std::vector<Clear> clear;
+    struct Mapped { Page* pg; size_t i; char* at; };
+    std::vector<Mapped> mapped;
+    mapped.reserve(picks.size());
+    const size_t refill0 = refill ? refill->size() : 0;
+    auto undo = [&](int rc) -> int {
+        (void)pend->clear_st.sync_all();
+        (void)st.sync_all();
+        const DeviceBackend* d = be();
+        for (const Mapped& m : mapped) {
+            rad_dev_set(m.pg->device);
+            (void)d->vmem_decommit(m.at, m.pg->len(m.i));
+        }
+        if (!mapped.empty()) (void)dev_settle_maps();
+        if (refill) refill->resize(refill0);
+        return rc;
+    };
     for (const Pick& p : picks) {
         const Chunk& c = p.pg->ch[p.i];
         rad_dev_set(p.pg->device);
         if (c.hloc == kAtBase) {
-            if (const int rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i); rc < 0) return rc;
+            char* at = p.pg->shadow + p.pg->off(p.i);
+            if (const int rc = map_dev(*p.pg, at, p.i); rc < 0) return undo(rc);
+            mapped.push_back({ p.pg, p.i, at });
             host.push_back(p);
             continue;
         }
         const int mrc = map_chunk(*p.pg, p.base, p.i);
-        if (mrc < 0) return mrc;
+        if (mrc < 0) return undo(mrc);
+        mapped.push_back({ p.pg, p.i, p.base + p.pg->off(p.i) });
         if (c.refill) {
             char* at = p.base + p.pg->off(p.i);
             if (mrc == 1) clear.push_back({ at, p.pg->len(p.i), p.pg->device });
@@ -1028,16 +1059,16 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         if ((c.on_disk || c.backed) && !c.dropped) disk.push_back(p);
     }
     if (!picks.empty())
-        if (const int rc = dev_settle_maps(); rc < 0) return rc;
+        if (const int rc = dev_settle_maps(); rc < 0) return undo(rc);
     /* Only refill chunks are cleared, and the refill writes nothing before its first read lands, so
      * the clears run beside that read (~20-40 ms of a large restore's) instead of ahead of it. */
-    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return rc;
+    if (const int rc = clear_issue(clear, pend->clear_st); rc < 0) return undo(rc);
     for (const Pick& p : host) {
         RadStream s = st.on(p.pg->device);
-        if (!s) return RAD_E_DEVICE;
+        if (!s) return undo(RAD_E_DEVICE);
         if (const int rc = rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i),
                                             p.pg->len(p.i), s); rc < 0)
-            return rc;
+            return undo(rc);
     }
     /* Round-robin over the cards, so each card's link has a chunk in flight while the drive
      * reads the next. */
@@ -1053,7 +1084,7 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
         }
     }
     /* With anything on disk, read_back waits for the stream, the host copies with it. */
-    if (const int rc = read_back(disk, st); rc < 0) return rc;
+    if (const int rc = read_back(disk, st); rc < 0) return undo(rc);
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1213,8 +1244,10 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
         for (; swapped < picks.size(); ++swapped) {
             const Pick& p = picks[swapped];
             rad_dev_set(p.pg->device);
-            if (const int r = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i)); r < 0)
+            if (const int r = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i)); r < 0) {
+                if (swapped > 0) (void)dev_settle_maps();
                 return r;
+            }
         }
         return dev_settle_maps();
     });
@@ -1245,13 +1278,10 @@ void dev_page_stats(int owner, int64_t* device, int64_t* host) {
     int64_t dv = 0, h = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                if (!pg.ch[i].out) dv += pg.len(i);
-                if (pg.ch[i].hloc) h += pg.len(i);
-            }
-        }
+        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+            if (!pg.ch[i].out) dv += pg.len(i);
+            if (pg.ch[i].hloc) h += pg.len(i);
+        });
     }
     for (VMem* v : vmems_of(owner)) {
         dv += v->committed();
@@ -1265,13 +1295,10 @@ std::map<int, int64_t> dev_page_out_bytes(int owner, bool live) {
     std::map<int, int64_t> m;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                const Chunk& c = pg.ch[i];
-                if (c.out && !(live && c.sealed && c.hloc == kAtBase)) m[pg.device] += pg.len(i);
-            }
-        }
+        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            if (c.out && !(live && c.sealed && c.hloc == kAtBase)) m[pg.device] += pg.len(i);
+        });
     }
     for (VMem* v : vmems_of(owner))
         if (v->parked()) m[v->device()] += v->parked_bytes();
@@ -1328,11 +1355,9 @@ std::map<int, int64_t> dev_page_mapped_bytes(int owner) {
     std::map<int, int64_t> m;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i)
-                if (!pg.ch[i].out) m[pg.device] += pg.len(i);
-        }
+        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+            if (!pg.ch[i].out) m[pg.device] += pg.len(i);
+        });
     }
     for (VMem* v : vmems_of(owner)) m[v->device()] += v->committed();
     return m;
@@ -1364,18 +1389,15 @@ int64_t dev_page_uncopied(int owner) {
     int64_t n = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                const Chunk& c = pg.ch[i];
-                /* A chunk the load filled from the container is counted as free: the check
-                 * against it almost always passes. */
-                if (c.out || c.discard || (c.sealed && (pg.refill || pg.has_copy(i))) ||
-                    pg.checkable(i))
-                    continue;
-                n += pg.patchable(i) ? c.dirty_bytes() : pg.len(i);
-            }
-        }
+        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+            const Chunk& c = pg.ch[i];
+            /* A chunk the load filled from the container is counted as free: the check against it
+             * almost always passes. */
+            if (c.out || c.discard || (c.sealed && (pg.refill || pg.has_copy(i))) ||
+                pg.checkable(i))
+                return;
+            n += pg.patchable(i) ? c.dirty_bytes() : pg.len(i);
+        });
     }
     return n;
 }
@@ -1385,16 +1407,13 @@ int64_t dev_page_drop_copies(int owner) {
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                Chunk& c = pg.ch[i];
-                if (c.out || c.hloc != kAtShadow) continue;
-                gone.push_back({ pg.shadow + pg.off(i), pg.len(i), pg.device });
-                c.hloc = kNoHost;
-                n += pg.len(i);
-            }
-        }
+        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
+            Chunk& c = pg.ch[i];
+            if (c.out || c.hloc != kAtShadow) return;
+            gone.push_back({ pg.shadow + pg.off(i), pg.len(i), pg.device });
+            c.hloc = kNoHost;
+            n += pg.len(i);
+        });
     }
     release_all(gone);
     return n;
@@ -1453,19 +1472,17 @@ int64_t dev_page_drop_host(int owner) {
     std::vector<Gone> gone;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (auto& [base, pg] : g_pages) {
-            if (pg.owner != owner) continue;
-            for (size_t i = 0; i < pg.ch.size(); ++i) {
-                Chunk& c = pg.ch[i];
-                if (!c.hloc || !(c.on_disk || c.backed || (pg.refill && c.sealed))) continue;
-                /* Out and read in place: unmapped now, it comes back from its other copy (on an
-                 * allocation its owner refills, the container: the page-in hands it back). */
-                gone.push_back({ (c.hloc == kAtBase ? base : pg.shadow) + pg.off(i), pg.len(i), pg.device });
-                if (c.hloc == kAtBase && pg.refill && !c.on_disk && !c.backed) c.refill = true;
-                c.hloc = kNoHost;
-                n += pg.len(i);
-            }
-        }
+        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+            Chunk& c = pg.ch[i];
+            if (!c.hloc || !(c.on_disk || c.backed || (pg.refill && c.sealed))) return;
+            /* Out and read in place: unmapped now, it comes back from its other copy (on an
+             * allocation its owner refills, the container: the page-in hands it back). */
+            char* host = c.hloc == kAtBase ? base : pg.shadow;
+            gone.push_back({ host + pg.off(i), pg.len(i), pg.device });
+            if (c.hloc == kAtBase && pg.refill && !c.on_disk && !c.backed) c.refill = true;
+            c.hloc = kNoHost;
+            n += pg.len(i);
+        });
     }
     release_all(gone);
     for (VMem* v : vmems_of(owner)) n += v->drop_host();

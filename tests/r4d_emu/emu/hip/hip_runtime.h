@@ -11,13 +11,19 @@
 #include <tuple>
 #include <vector>
 
+/* a unit that names its dynamic LDS at file scope (extern __shared__, which the host lacks) reads
+ * the launch's instead when this is defined (r4d_ds41_ggml.hip, r4d_ds41_ggml_mr.hip) */
+#define R4D_EMU_HOST 1
 #define __global__
 #define __device__
 #define __host__
 #define __shared__ static
 #define __constant__
 #define __forceinline__ inline
-#define __launch_bounds__(n)
+/* Empty: libstdc++ spells its own attribute __attribute__((__noinline__)), which an expansion to
+ * another attribute would break; inlining does not change what the emulation computes. */
+#define __noinline__
+#define __launch_bounds__(...)
 /* R4D_WAVES (r4d_common.h) names a kernel attribute; on the host it becomes an empty attribute */
 #define amdgpu_waves_per_eu(lo, hi)
 #define __align__(n) __attribute__((aligned(n)))
@@ -141,6 +147,11 @@ inline emu_v8f emu_wmma_bf16(emu_v8bf a, emu_v8bf b, emu_v8f c) {
 #define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c) emu_wmma_bf16((a), (b), (c))
 typedef _Float16 emu_v8h __attribute__((ext_vector_type(8)));
 emu_v8f emu_wmma_f16(emu_v8h a, emu_v8h b, emu_v8f c);
+/* the __fp16 fragments of r4d_dt16.h (DT16<1>), the same bits */
+typedef __fp16 emu_v8hf __attribute__((ext_vector_type(8)));
+inline emu_v8f emu_wmma_f16(emu_v8hf a, emu_v8hf b, emu_v8f c) {
+    return emu_wmma_f16(__builtin_bit_cast(emu_v8h, a), __builtin_bit_cast(emu_v8h, b), c);
+}
 #define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c) emu_wmma_f16((a), (b), (c))
 /* v_wmma_f32_16x16x16_fp8_fp8 (gfx12, wave32): the bf16 form's layout with eight E4M3 bytes a
  * lane, element e in byte e. Each output is c plus its 16 products in k order: not the hardware's

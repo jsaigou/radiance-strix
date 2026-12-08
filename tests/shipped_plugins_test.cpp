@@ -94,22 +94,24 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "bailinghybrid", "gguf_ftype_7" }, { "bailinghybrid", "gguf_ftype_15" },
         { "bailinghybrid", "gguf_ftype_17" }, { "bailinghybrid", "gguf_ftype_18" },
         { "bailinghybrid", "gguf_ftype_25" },
-        { "clef", "fp8_e4m3" }, { "embeddinggemma2", "" },
+        { "clef", "fp8_e4m3" }, { "embeddinggemma2", "" }, { "ernie55", "" },
         { "fishomni", "bsgemm-moe" }, { "flint", "" }, { "flux3", "" }, { "flux3distilled", "" },
-        { "gemma3", "" }, { "gemma4", "" },
-        { "gemma4", "compressed-tensors" }, { "glm5next", "" },
+        { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
+        { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "glm5next", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
-        { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen35", "" },
+        { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
+        { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
-        { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" }, { "qwen35moe", "fp8_e4m3" },
-        { "qwen35moe", "w8a8_fwht128" },
+        { "qwen35", "exl3" }, { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
+        { "qwen35moe", "exl3" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
         { "qwen35moe", "gguf_ftype_*" },
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
-        { "minimaxmusic3", "" }, { "qwen4exp", "" }, { "qwenimage21", "" },
+        { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
+        { "qwenimage21", "" },
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
-        { "unlimitedocr", "" } };
+        { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
     for (const auto& [k, name] : keys) got.insert(k);
     if (got != want)
@@ -310,4 +312,17 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
         if (!k.chain_fenced) fprintf(stderr, "    %s chains and answers 1\n", k.info->name);
     }
     CHECK(chained > 0);
+}
+
+/* Every shipped quantiser plugin loads with no clash: quantiser names are unique across plugins,
+ * and a clash refuses the later plugin whole. */
+TEST(the_shipped_quantisers_load) {
+    Registry r;
+    const int st = r.load_dir(dir_of("quantizers"), {});
+    if (st == RAD_E_IO && r.plugins().empty())
+        ARTIFACT_MISSING("the quantiser plugins under " + dir_of("quantizers"));
+    if (!r.load_errors().empty()) fprintf(stderr, "%s", errors(r).c_str());
+    CHECK_OK(st);
+    CHECK(r.load_errors().empty());
+    CHECK(!r.plugins().empty());
 }

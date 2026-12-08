@@ -47,6 +47,7 @@ set(R3D_UNITS
   # ops, the activations, cast, softmax, embed_lookup, gather_rows and scatter_rows, rope and
   # kv_store. This is the set the engine refuses on a card with no device kernel library.
   "r3d_model_bf16|"
+  "r3d_rounded_rope|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   "r3d_sample_pre_f32|"
@@ -199,12 +200,21 @@ foreach(u ${R3D_UNITS})
   list(APPEND R3D_SRC "${src}")
 endforeach()
 
+# These kernels use the gfx11 wave32 instructions shared by RDNA3 and Strix Halo.
+# Compile the same sources for this target so their attention and norm stay in sync.
+list(APPEND R3D_SRC
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_encoder_bf16.hip")
+
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
-# without ROCm. libr3d has no layout source: nothing it serves is repacked, because a dot2 GEMM
-# reads a weight in the order it is stored (see r3d_rows.cpp). There is no fusion source because
-# no fused row exists.
+# without ROCm. On gfx1100 the dense and routed IQR rows add their reversible host weight layouts.
 set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp)
+if(R3D_GPU_TARGETS STREQUAL "gfx1100")
+  list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
+  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
+  list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp)
+endif()
 
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}
@@ -217,6 +227,9 @@ rad_add_plugin(libr3d kernels
 # (core/plugin/loader.cpp, target_covers). A library built for two archs says two.
 string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
+if(R3D_GPU_TARGETS STREQUAL "gfx1100")
+  target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR)
+endif()
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol

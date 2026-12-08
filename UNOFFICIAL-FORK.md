@@ -6,34 +6,43 @@ documentation, support and bug reports. This fork is not affiliated with or endo
 
 All credit for Radiance belongs to Deadcode and the radiance contributors listed in [`NOTICE`](NOTICE).
 
-## Branch `radiance-2x-port`: the kernel work on upstream 2.x
+## Branch `radiance-2x-port`: the kernel work on upstream 2.4.1
 
-This branch is the original at commit [`f1113ee9`](https://codeberg.org/StillDeadcode/radiance) (`v2.2.0` plus 102 commits) with this fork's kernel, format,
-architecture-plugin and tooling work forward-ported onto it. It is published as **one snapshot commit** on top of this fork's 1.17-based history; the
-original's own per-commit history, and its authors, are in the original repository. All credit for the 2.x engine belongs to Deadcode and the radiance
-contributors (see [`NOTICE`](NOTICE)). The Haru work on this fork's `main` is **not** included.
+This branch is the original's [`v2.4.1`](https://codeberg.org/StillDeadcode/radiance) (commit `fe12b49a`) with this fork's kernel, format,
+architecture-plugin and tooling work carried onto it, including the Qwen4-35B-A3B work. It is published as **snapshot commits** on top of this fork's
+history; the original's own per-commit history, and its authors, are in the original repository. All credit for the 2.x engine belongs to Deadcode and
+the radiance contributors (see [`NOTICE`](NOTICE)). The Haru work on this fork's `main` is **not** included.
 
-**One file is left out.** `data/flint-zero-bias.safetensors` (an all-zero tensor that the Flint conversion recipes pass to `rad-convert --add`) is not
-published here, because this repository's push guard never publishes `*.safetensors` files. Take it from the original at the commit above.
+**Three data files are left out.** `data/flint-zero-bias.safetensors` (an all-zero tensor the Flint conversion recipes pass to `rad-convert --add`),
+`data/vectors/inkling2-control-vector.gguf` and `tests/data/golden/inkling2_vision_tiny.safetensors` (a test fixture) are not published here, because this
+repository's push guard does not publish tensor files. Take them from the original at the commit above. The build skips the Inkling2 control vector
+when it is absent, which is this branch's one change to the build.
 
-**Identifiers that moved** (upstream 2.x had taken the same numbers; its meanings are kept): routed-expert formats IQ4_NL, Q5_0, Q2_0, IQ3_XXS, IQ2_S,
-`w3nl64a8h` and IQ4_XS are 13 to 19 (were 10 to 16); the kernel template value of the 3-bit codebook is `W4 = 12` (was 5); its interleave mode bit is 7 (was 5).
+**Identifiers that moved** relative to the 1.17-based fork (upstream 2.x had taken the same numbers; its meanings are kept): routed-expert formats IQ4_NL,
+Q5_0, Q2_0, IQ3_XXS, IQ2_S, `w3nl64a8h` and IQ4_XS are 13 to 19 (were 10 to 16); the kernel template value of the 3-bit codebook is `W4 = 12` (was 5);
+its interleave mode bit is 7 (was 5). 2.x takes its settings from a YAML file (`radiance --config FILE`), and the packed KV caches (`fp8_v4`, `k6_v4`)
+no longer exist: use `i8`.
 
-**Behaviour differences from the 1.17-based fork.** 2.x takes its settings from a YAML file (`radiance --config FILE`), and the packed KV caches (`fp8_v4`,
-`k6_v4`) no longer exist: use `i8`.
+**What was tested** (Strix Halo, gfx1151, ROCm 10.1, one GPU):
 
-**What was tested** (Strix Halo, gfx1151, ROCm 10.1.0; one container, Qwen3.8-Flash-Next `flash-size.rad`, `RADIANCE_KERNELS=libhalo`, one GPU):
+- A full build of every target succeeds.
+- **The host test suite does not pass.** 14 of 251 tests fail (GPU and speed tests excluded). Five of those also fail on unmodified v2.4.1
+  (`gbnf_test_shard1`, `kbench_test`, `kbench_mutant_test`, `mm_test`, `oot_plugins`). **Nine fail only here:**
+  `arch_test`, `checkpoint_test`, `convert_test`, `engine_e2e_test`, `ernie55_test`, `ernie55_ffn_test`, `ernie55_dspark_test`, `nemotronh_test`,
+  `qwen3vl_arch_test`. Among them are Qwen3 embedding and reranker conversion and a GGUF import. Do not rely on those areas from this branch.
+  Only `arch_test` has been looked into: Qwen4 does not offer the `i4r`/`i6r` KV caches, a missing option to be fixed later
+  ([`fork-notes/09-qwen4-rotated-kv-caches-not-served.md`](fork-notes/09-qwen4-rotated-kv-caches-not-served.md)).
+The results below were measured on the same source **before** the last three build fixes (duplicate lines left by the merge, in `libavx` and an MTP
+header; no GPU kernel changed). They were not repeated afterwards.
 
-- Against the 1.17-based fork engine on the same container with `bf16` KV: mean KL 0.000000 and top-1 agreement 1.0000 over 1,575,352 positions.
-- 1,405 English and Japanese benchmark prompts (old engine with `k6_v4` KV, this branch with `i8`): 93.8% against 93.9% (English, 835), 85.3% against 84.9%
-  (Japanese, 570); no task differs significantly.
-- Speed against the old engine: single-stream decode about 2-3% **slower**; three-stream decode and time to first token level.
-- At 131072 tokens with 3 sequences and speculation depth 2: tool calls, prefix-cache reuse across turns, and three concurrent 126k-token prompts.
-- CPU test suite: the failing tests are the ones that also fail on the unmodified base commit with this toolchain (`museglimmer_test` does not compile there
-  either). The two GPU tests that fail also fail identically on the base.
+- `halo_selftest`: 14,306 passed, 341 skipped, 0 failed. `quant_ggml_test`: 438 checks, 0 failures.
+- Qwen4-35B-A3B (a W4NL64 container): in daily use on this build; images and a short video were checked through the OpenAI-compatible API.
+- Qwen4-35B-A3B re-quantised to IQ4_XS: loads and answers, with identical bytes across repeats, after a fix to the `split` operand of the IQ4_XS routed GEMM.
+- Qwen3.6-35B-A3B (IQ8R): 8 of 8 outputs identical to the earlier 2.x build.
+- Qwen3.8-Flash-Next: plans completely (all operations and weights resolve). It was **not** re-run end to end on this snapshot.
 
-**Not tested on this branch:** every other container (including the Qwen3.6 and Qwen3.8-27B ones the 1.17-based branches were checked on), the lossless
-GGUF import end to end, multiple GPUs, other GPUs, long soaks.
+**Not tested:** quality benchmarks on this snapshot, other containers, GGUF import for the Qwen4 architecture (not supported), multiple GPUs, other GPUs,
+long soaks. The measurements published for the previous snapshot (commit `e3374ff0`, tag `strix-halo-2x-r1`) were not repeated.
 
 ## Why this fork exists
 

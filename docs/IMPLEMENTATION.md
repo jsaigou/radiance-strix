@@ -46,9 +46,17 @@ libquant/         the built-in quantisers rad-convert's recipes name: grids, tra
 plugin/spechub/   the draft-coupling ops (`mtp_couple_propose`, `mtp_couple_verify`, `mtp_trav_verify`,
                   `dflash_couple_propose`, `draft-coupling: on`): schemas and shapes on the host,
                   launches on the card and in a host reference
+plugin/glm/       GLM-5.3-Flash's fused kernels, ops only glm5next issues
+plugin/exl3i/     EXL3-V3 on gfx1201: `exl3i_dense` (trellis linears at any rate in 1/8 steps), the
+                  A8 path's quantiser, the head's rerank and the trellis and fwht128 token tables
+plugin/exl3quant/ the `exl3i` quantiser: imports EXL3-V3 levels into the exl3i encoding
+plugin/qwen35_exl3/, plugin/gemma4_exl3/
+                  the architectures (`qwen35`, `exl3`) and (`gemma4`, `exl3`) over those linears
+plugin/exl3import/ the EXL3-V3 decode (the oracle) and interface headers the four share
+plugin/lora_plain/ optional host kernel plugin decoding rotated int8 weights for runtime LoRA
 arch/<id>/        one architecture plugin per directory
-tools/            rad-info, rad-convert, rad-export, rad-kbench, rad-tune, rad-schemas,
-                  rad-tokcheck, rad-yaml, rad-chatparse, rad-gbnf-check
+tools/            rad-info, rad-convert, rad-sidecar, rad-export, rad-kbench, rad-tune,
+                  rad-schemas, rad-tokcheck, rad-yaml, rad-chatparse, rad-gbnf-check
 cmake/            rad_add_plugin, and the package config an out-of-tree plugin find_package()s
 scripts/          harnesses for serving, tracing and profiling a running engine
 dashboard/        the page the engine serves at `/` (React, built by Vite into
@@ -59,9 +67,9 @@ integrations/     clients of the HTTP API (ComfyUI nodes)
 data/             kernels.rkb and kernels_moe.rkb: recorded references rad-kbench replays with
                   no model. Two, because no one container declares the whole vocabulary.
                   recipes/: the quantisation recipes of the containers this tree serves
-docs/KERNELS.md   what rad-kbench last measured, generated and checked in
-vendor/           llama.cpp lifts tracked to an upstream commit (vendor/UPSTREAM), changed only
-                  through vendor/patches/; yyjson and cpp-httplib
+docs/KERNELS.md   shipped kernel libraries and how to run rad-kbench verification/benchmarks
+vendor/           llama.cpp and cpp-httplib lifts tracked in vendor/UPSTREAM (chat/jinja
+                  maintained in place; remaining diffs in vendor/patches/)
 tests/            ctest
 ```
 

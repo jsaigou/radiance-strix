@@ -231,7 +231,7 @@ TEST(json_dom_api_carries_the_shapes_callers_use) {
     Json j = { { "name", "edit" }, { "count", 3 }, { "ratio", 0.5 }, { "on", true },
                { "tags", Json::array({ "a", "b" }) }, { "none", nullptr } };
     CHECK(j.is_object());
-    CHECK_EQ(j.size(), 6u);
+    REQUIRE_EQ(j.size(), 6u);
     CHECK_EQ(j["name"].get<std::string>(), std::string("edit"));
     CHECK_EQ(j["count"].get<int>(), 3);
     CHECK(j["count"].is_number_integer() && !j["count"].is_number_unsigned());
@@ -414,7 +414,7 @@ TEST(json_parse_duplicate_keys_and_large_flat_objects) {
     }
     text += ",\"tok0\":-1}";
     const Json big = Json::parse(text);
-    CHECK_EQ(big.size(), 20000u);
+    REQUIRE_EQ(big.size(), 20000u);
     CHECK_EQ(big["tok0"].get<int64_t>(), -1LL);
     CHECK_EQ(big["tok12345"].get<int64_t>(), (long long)(12345 * 7 % 100000));
     CHECK_EQ(big["tok19999"].get<int64_t>(), (long long)(19999 * 7 % 100000));
@@ -422,6 +422,44 @@ TEST(json_parse_duplicate_keys_and_large_flat_objects) {
     CHECK_EQ(it.key(), std::string("tok0"));
     ++it;
     CHECK_EQ(it.key(), std::string("tok1"));
+}
+
+TEST(json_parse_container_bounds_and_discarded_contract) {
+    auto nested = [](int depth) {
+        std::string s(depth, '[');
+        s += '1';
+        s.append(depth, ']');
+        return s;
+    };
+    bool over = false, deep = false;
+    const Json ok = Json::parse_container(nested(Json::kContainerDepth), &over, &deep);
+    CHECK(!over && !deep && ok.is_array());
+
+    const Json bad = Json::parse_container(nested(Json::kContainerDepth + 1), &over, &deep);
+    CHECK(!over && deep && bad.is_discarded());
+    CHECK(std::string(Json::bound_why(over, deep)).find("deep") != std::string::npos);
+    CHECK(std::string(Json::bound_why(true, false)).find("values") != std::string::npos);
+    CHECK(std::string(Json::bound_why(false, false)).find("valid") != std::string::npos);
+    CHECK(Json::parse_container(nested(Json::kContainerDepth + 1)).is_discarded());
+}
+
+TEST(json_pointer_unescaping_and_malformed_hops) {
+    const Json j = Json::parse(R"({"a/b":1,"m~n":2,"~1":3,"tags":["x","y"]})");
+    CHECK(j.contains(Json::json_pointer("")));
+    CHECK(j.at(Json::json_pointer("")).is_object());
+
+    CHECK_EQ(j.at(Json::json_pointer() / "a/b").get<int>(), 1);
+    CHECK_EQ(j.at(Json::json_pointer() / "m~n").get<int>(), 2);
+    CHECK_EQ(j.at(Json::json_pointer() / "~1").get<int>(), 3);
+    CHECK_EQ(j.at(Json::json_pointer("/~01")).get<int>(), 3);
+
+    CHECK(!j.contains(Json::json_pointer("tags/0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/ 0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/+0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/-0")));
+    CHECK(!j.contains(Json::json_pointer("/tags/00")));
+    CHECK_THROWS(j.at(Json::json_pointer("/tags/ 0")));
+    CHECK_EQ(j.at(Json::json_pointer("/tags/0")).get<std::string>(), std::string("x"));
 }
 
 RAD_TEST_MAIN()

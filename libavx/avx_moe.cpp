@@ -289,7 +289,6 @@ static const RadPlanesHeader* cb_joined(const RadTensor& t) {
  * sign is bit 3, so code 8 is negative zero. */
 static const float kCbE2m1[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
-
 /* An expert's codes: 1 with `out` filled, or 0 for a plain plane these kernels do not read as a
  * codebook. The u4/u5 forms are always joined (only their table says what a code means); Q5_0 and
  * Q2_0 arrive as a plain i5 or u2 plane, whose code is the level (Q5_0) or the level plus one
@@ -672,7 +671,6 @@ static inline void cb_block(const float* const* A, const float* B, int64_t ldb, 
 
 /* A call's operands and geometry, as moe_gemm_impl read them. */
 struct CbCall {
-    bool fp4 = false;   /* NVFP4 codes (cb_codes) rather than u4 or u5 */
     const RadTensor *A = nullptr, *sorted = nullptr, *off = nullptr, *Y = nullptr;
     const RadTensor* Wq[4] = {};
     const RadTensor* wsq[4] = {};
@@ -941,7 +939,7 @@ static int moe_codebook(const CbCall& c) {
         }
         CbExp& x = ex[e];
         x = CbExp{};
-        const int jc = cb_codes(w, n, k, &x, c.fp4);
+        const int jc = cb_codes(w, n, k, &x);
         if (jc < 0) return jc;
         if (jc == 0) return RAD_E_DTYPE;
         const int js = cb_scale(c.wsq[q] ? &s : nullptr, &x);
@@ -1108,7 +1106,6 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
                   Wq[0]->dtype == RAD_I5 || Wq[0]->dtype == RAD_U2 || fp4)) {
         CbCall c;
         c.A = A; c.sorted = sorted; c.off = off; c.Y = Y;
-        c.fp4 = fp4;
         for (int q = 0; q < 4; ++q) {
             c.Wq[q] = Wq[q]; c.wsq[q] = wsq[q]; c.Nq[q] = Nq[q]; c.Kq[q] = Kq[q];
         }

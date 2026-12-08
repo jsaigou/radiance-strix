@@ -79,9 +79,9 @@ MetaKV h3_fixture() {
         .set("transformer.attention_head_dim", "128").set("transformer.ffn_dim", "256")
         .set("vae.latent_channels", "24").set("vae.clip_length", "17").set("vae.token_drop", "3")
         .set("vae.decoder_num_register_tokens", "4").set("vae.decoder_num_layers", "1")
-        .set("vae.block_out_channels", "[128,256,512,512,1024,1024]")
-        .set("vae.spatial_downsample_factors", "[1,2,2,2,2,1]")
-        .set("vae.temporal_downsample_factors", "[1,1,2,2,1,1]")
+        .set("vae.block_out_channels", "[128,256,256,512,512,1024]")
+        .set("vae.spatial_downsample_factors", "[2,2,2,2,1,1]")
+        .set("vae.temporal_downsample_factors", "[1,2,2,1,1,1]")
         .set("audio_vae.latent_channels", "32").set("audio_vae.sampling_rate", "32000")
         .set("audio_vae.decoder_rates", "[2,2,2,2,2,5,5]")
         .set("audio_vae.decoder_kernel_sizes", "[4,4,4,4,4,10,10]")
@@ -198,6 +198,303 @@ TEST(h3_a_song_guide_keyframe_reads_its_own_soundtrack_slot) {
     /* A second soundtrack keyframe has no slot. */
     tab = { 0, 2, 0, 0, 40, 100, 0, 40, 0 };
     CHECK(!ref_pack_of(&g, tab.data(), &p, false));
+}
+
+TEST(h3_sparse_capacity_covers_packed_video_and_prefix_padding) {
+    using namespace minimaxh3;
+    CHECK_EQ(vsa_prefix_tiles(INT64_MAX), INT64_MAX / kVsaRows + 1);
+    const int64_t area = 864 * 480, budget = 32768;
+    int64_t tiles = 0, keep = 0;
+    vsa_bounds(0.9, area, budget, &tiles, &keep);
+    REQUIRE(tiles > 0 && tiles <= kVsaTileLimit);
+    REQUIRE(keep > 0 && keep <= tiles);
+    for (int64_t width = kMult; width * width <= kMaxAspect * area; width += kMult)
+        for (int64_t height = kMult; height * height <= kMaxAspect * area && height * width <= area; height += kMult)
+            for (int64_t chunks = kMinChunks; chunks <= kMaxChunks; ++chunks) {
+                const int64_t frames = max_lat_frames(chunks);
+                const int64_t rows = frames * (height / kMult) * (width / kMult);
+                if (rows >= budget) continue;
+                const int64_t video = vsa_video_tiles(frames, height / kMult, width / kMult);
+                const int64_t prefix = vsa_prefix_tiles(budget - rows) + kVsaPrefixSegments;
+                if (prefix + video <= kVsaTileLimit) CHECK(prefix + video <= tiles);
+                CHECK(vsa_keep(0.9, video) <= keep);
+            }
+}
+
+TEST(h3_sparse_profiles_select_dense_prefixes_and_reject_invalid_cutoffs) {
+    for (bool gated : {false, true}) {
+        auto meta = h3_fixture();
+        meta.set("transformer.num_layers", "2")
+            .set("fastvideo_inference.attention_backend", "VIDEO_SPARSE_ATTN_H3")
+            .set("fastvideo_inference.vsa_sparsity", "0.9")
+            .set("fastvideo_inference.vsa_tile_size", "64")
+            .set("fastvideo_inference.vsa_gate_compress", gated ? "1" : "0")
+            .set("fastvideo_inference.vsa_dense_prefix_layers", gated ? "0" : "1")
+            .set("fastvideo_inference.vsa_min_tokens", gated ? "0" : "4096");
+        for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+            RadBuilder builder;
+            h3_encodings(builder);
+            auto ctx = build_ctx(rank, world);
+            ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            CHECK_EQ(model.vsa_gated, gated);
+            CHECK_EQ(model.dit[0].op_vsa != 0, gated);
+            CHECK(model.dit[1].op_vsa != 0);
+            CHECK_EQ(model.dit[0].op_attn != 0, !gated);
+            CHECK_EQ(model.dit[1].op_attn != 0, !gated);
+            const auto* qkv = named_buffer(builder, "dit.qkv");
+            REQUIRE(qkv);
+            CHECK_EQ(qkv->d.shape[1], (gated ? 4 : 3) * model.gd.q_dim());
+        }
+    }
+    for (const char* value : {"-1", "2"}) {
+        auto meta = h3_fixture();
+        meta.set("transformer.num_layers", "2")
+            .set("fastvideo_inference.attention_backend", "VIDEO_SPARSE_ATTN_H3")
+            .set("fastvideo_inference.vsa_gate_compress", "0")
+            .set("fastvideo_inference.vsa_dense_prefix_layers", value)
+            .set("fastvideo_inference.vsa_sparsity", "0.9")
+            .set("fastvideo_inference.vsa_tile_size", "64");
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx(); ctx.max_tok = 1000000;
+        CHECK_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+}
+
+namespace {
+struct DitStep {
+    std::vector<std::string> ops;          // the op of every issue, in order
+    std::vector<std::vector<bool>> none;   // for each issue, whether each operand is RAD_NONE
+    std::string failure;
+    size_t lint = 0;
+};
+// One VSTEP pass on a declared model, recorded: no references, no GPU. Returns the issued ops.
+DitStep issue_dit_step(RadBuilder& builder, int64_t n_text, int32_t n_audio) {
+    const int32_t lat_frames = 4, lat_h = 8, lat_w = 8;
+    const int64_t arows = minimaxh3::kAudioCh * n_audio;
+    const int64_t vrows = (int64_t)lat_frames * (lat_h / minimaxh3::kPatch) * (lat_w / minimaxh3::kPatch);
+    const int64_t rows = n_text + arows + vrows;
+    std::vector<int32_t> seg_cu = {0, (int32_t)n_text, (int32_t)(n_text + arows), (int32_t)rows};
+    std::vector<int32_t> lat_cu = {0, (int32_t)vrows, 0, (int32_t)(minimaxh3::kAudioCh * n_audio)};
+    std::vector<int32_t> geom_d(RAD_VGEOM_N, 0), one = {0, 1}, cu = {0, (int32_t)rows};
+    std::vector<float> sched(16, 0.5f), pos(3 * (size_t)rows, 0.f);
+    std::vector<uint32_t> seed = {1, 0, 2, 0};
+    RadVideoGenBatch v{};
+    v.lane = 0;
+    v.geom = {(int32_t)n_text, 17, lat_frames, lat_h, lat_w, n_audio};
+    v.geom_d = geom_d.data(); v.lane_d = one.data(); v.first_d = one.data() + 1;
+    v.seg_cu = seg_cu.data(); v.lat_cu = lat_cu.data();
+    v.step = 1; v.sched = sched.data(); v.pos = pos.data(); v.seed = seed.data();
+    v.mod_cu = seg_cu.data();
+    RadBatch batch{};
+    batch.gen = RAD_GEN_PASS_VSTEP;
+    batch.n_tok = rows; batch.n_seq = 1;
+    batch.cu_seqlens = cu.data();
+    batch.vgen_b = &v;
+    RadCtx run{};
+    run.b = &builder;
+    run.batch = &batch;
+    minimaxh3::step(&run, &batch);
+    DitStep out;
+    out.failure = run.step_fail;
+    for (const auto& issue : run.issues) {
+        out.ops.push_back(builder.op_of(issue.op)->op);
+        std::vector<bool> none;
+        for (const auto& operand : issue.opd) none.push_back(operand.kind == RAD_OPK_NONE);
+        out.none.push_back(none);
+    }
+    if (out.failure.empty()) out.lint = report_lint(lint_step(builder, {&run}));
+    return out;
+}
+int count_op(const DitStep& s, const char* op) {
+    int n = 0;
+    for (const auto& o : s.ops) n += o == op;
+    return n;
+}
+}
+
+// The recorder test the declare-only tests above lack: it issues a VSTEP on the recorded graph and
+// lints it, for the gated profile, the ungated one above vsa_min_tokens, the ungated one below it
+// (dense fallback on every layer) and the ungated one with a dense prefix layer.
+TEST(h3_sparse_profiles_issue_the_ops_each_profile_declares) {
+    struct Case { bool gated; const char* prefix; const char* min_tokens; int sparse_layers; int dense_layers; };
+    const Case cases[] = {
+        {true,  "0", "0",       2, 0},   // gated: every layer sparse
+        {false, "0", "1",       2, 0},   // ungated, step above vsa_min_tokens: every layer sparse
+        {false, "0", "1000000", 0, 2},   // ungated, step below it: dense fallback on every layer
+        {false, "1", "1",       1, 1},   // ungated, dense prefix layer 0, sparse layer 1
+        {false, "1", "1000000", 0, 2},   // dense prefix and below the cutoff: all dense
+    };
+    for (const Case& cs : cases) {
+        auto meta = h3_fixture();
+        meta.set("transformer.num_layers", "2")
+            .set("fastvideo_inference.attention_backend", "VIDEO_SPARSE_ATTN_H3")
+            .set("fastvideo_inference.vsa_sparsity", "0.9")
+            .set("fastvideo_inference.vsa_tile_size", "64")
+            .set("fastvideo_inference.vsa_gate_compress", cs.gated ? "1" : "0")
+            .set("fastvideo_inference.vsa_dense_prefix_layers", cs.prefix)
+            .set("fastvideo_inference.vsa_min_tokens", cs.min_tokens);
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const DitStep s = issue_dit_step(builder, 100, 50);
+        CHECK(s.failure.empty());
+        CHECK_EQ(s.lint, (size_t)0);
+        CHECK_EQ(count_op(s, "attn_vsa"), cs.sparse_layers);
+        CHECK_EQ(count_op(s, "vsa_select"), cs.sparse_layers);
+        CHECK_EQ(count_op(s, "attn_dense") + count_op(s, "attn_prefix_self"), cs.dense_layers);
+        // The ungated sparse issues pass the pooled values, coarse buffer and gate as none; the gated
+        // form passes all three.
+        for (size_t i = 0; i < s.ops.size(); ++i) {
+            if (s.ops[i] == "vsa_select") {
+                CHECK_EQ(s.none[i][2], !cs.gated);   // pooled values
+                CHECK_EQ(s.none[i][6], !cs.gated);   // coarse
+            } else if (s.ops[i] == "attn_vsa") {
+                CHECK_EQ(s.none[i][6], !cs.gated);   // coarse
+                CHECK_EQ(s.none[i][7], !cs.gated);   // gate
+            }
+        }
+    }
+}
+
+TEST(h3_audio_encoder_snake_operands_are_host_domain) {
+    // The f32 snake has only a host kernel; a host op handed a VRAM pointer faults the CPU.
+    auto meta = h3_fixture();
+    meta.set("audio_vae.encoder_rates", "[2,4,4,5,5]").set("audio_vae.latent_dim", "2048")
+        .set("audio_vae.encoder_dim", "64").set("audio_vae.num_attention_heads", "8");
+    RadBuilder builder; h3_encodings(builder);
+    builder.encs.push_back({"aenc.mp.weight", rad_enc_plain(RAD_F32)});
+    auto ctx = build_ctx(); ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    int snakes = 0;
+    for (const auto& op : builder.ops) {
+        if (op.op != "snake") continue;
+        ++snakes;
+        for (const auto* list : {&op.reads, &op.writes})
+            for (const rad_buf id : *list) {
+                REQUIRE(id >= 1 && (size_t)id <= builder.bufs.size());   // handles are 1-based
+                const auto& buf = builder.bufs[(size_t)id - 1];
+                CHECK_EQ(buf.d.domain, RAD_DOMAIN_HOST);
+            }
+    }
+    CHECK_EQ(snakes, 5 * 7 + 1);   // a block: three units of two, one closing; plus the last
+}
+
+/* A rotated four-bit DiT needs rotated activation producers on every TP rank;
+ * interpreting its codes in the unrotated W8A8 basis changes the denoiser. */
+TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank)
+        for (bool supported : {true, false}) {
+            RadBuilder builder;
+            for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"})
+                builder.encs.push_back({std::string("dit.blk.0.") + projection + ".weight", encoding});
+            h3_encodings(builder);
+            if (!supported) builder.undeclared.insert("rms_mod_had_quant_i8g");
+            auto ctx = build_ctx(rank, world);
+            ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx),
+                       supported ? RAD_OK : RAD_E_UNSUPPORTED);
+            if (!supported) continue;
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            CHECK(model.a_hm.q8_rot);
+            CHECK(model.a_attn.q8_rot);
+            const auto* attention_quant = builder.op_of(model.dit[0].q_attn.op);
+            REQUIRE(attention_quant);
+            CHECK_EQ(attention_quant->op, std::string("had_quant_act_i8g"));
+            // ffn_down is not fed by a producer (silu only): it quantizes its own input, and for a
+            // rotated weight that quantizer must be the rotating one, read by the rotated GEMM.
+            const auto* down_quant = builder.op_of(model.dit[0].down.op_q);
+            REQUIRE(down_quant);
+            CHECK_EQ(down_quant->op, std::string("had_quant_act_i8g"));
+            const auto* down_gemm = builder.op_of(model.dit[0].down.op);
+            REQUIRE(down_gemm);
+            CHECK_EQ(pstr(down_gemm, "dtype"), std::string("w4a8i8_asym"));
+            int producers = 0;
+            for (const auto& op : builder.ops)
+                producers += op.op == "rms_mod_had_quant_i8g";
+            CHECK(producers > 0);
+        }
+}
+
+/* Reference clips and pictures use the same device encoder graph on every rank. */
+TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
+    for (bool same_final_width : {false, true}) {
+        auto meta = h3_fixture();
+        if (same_final_width) meta.set("vae.block_out_channels", "[128,256,256,512,512,512]");
+        for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+            RadBuilder builder;
+            h3_encodings(builder);
+            auto ctx = build_ctx(rank, world); ctx.max_tok = 1000000;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+            const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+            REQUIRE(model.venc);
+            for (int frames : {1, 17}) {
+                int32_t geometry[25]{};
+                REQUIRE(minimaxh3::venc_geom(frames, 256, 256, geometry));
+                std::vector<float> pixels((size_t)geometry[23] * 256 * 256 * 3);
+                RadVideoGenBatch video{};
+                video.enc_pixels = pixels.data(); video.enc_geom_d = geometry;
+                video.enc_frames = geometry[23]; video.enc_height = video.enc_width = 256;
+                video.enc_kind = frames == 1 ? RAD_ENC_IMAGE : RAD_ENC_VIDEO;
+                video.enc_slot = 1;
+                RadBatch batch{}; batch.gen = RAD_GEN_PASS_VENCODE; batch.vgen_b = &video;
+                RadCtx call; call.b = &builder; call.batch = &batch; call.rank = rank; call.world = world;
+                minimaxh3::step(&call, &batch);
+                CHECK(call.step_fail.empty());
+                for (int level = 0; level < 4; ++level) {
+                    const auto* down = builder.op_of(model.v_lv[(size_t)level].op_dn);
+                    REQUIRE(down);
+                    CHECK_EQ(pint(down, "stride"), 2);
+                    CHECK_EQ(pint(down, "stride_t"), level == 1 || level == 2 ? 2 : 1);
+                    const int geometry_level = level + 1;
+                    const int64_t expected_rows = (int64_t)geometry[3 * geometry_level] *
+                        geometry[3 * geometry_level + 1] * geometry[3 * geometry_level + 2];
+                    bool found = false;
+                    for (const auto& issue : call.issues)
+                        if (issue.op == model.v_lv[(size_t)level].op_dn) {
+                            found = true;
+                            CHECK_EQ(issue.n, expected_rows);
+                        }
+                    CHECK(found);
+                }
+                int convolutions = 0;
+                for (const auto& issue : call.issues) {
+                    const auto* op = builder.op_of(issue.op);
+                    if (!op || op->op != "conv3d_ndhwc") continue;
+                    ++convolutions;
+                    if (pstr(op, "pad") == "down") {
+                        CHECK_EQ(pint(op, "stride"), 2);
+                        CHECK(pint(op, "stride_t") == 1 || pint(op, "stride_t") == 2);
+                    } else {
+                        CHECK_EQ(pint(op, "stride"), 1);
+                        CHECK_EQ(pint(op, "stride_t"), 1);
+                        CHECK_EQ(pstr(op, "pad"), std::string("same"));
+                    }
+                }
+                CHECK(convolutions > 0);
+                CHECK_LINT(builder, &call);
+            }
+        }
+    }
+}
+
+TEST(h3_reference_encoder_refuses_stride_profiles_its_geometry_cannot_serve) {
+    for (bool spatial : {false, true}) {
+        auto meta = h3_fixture();
+        meta.set(spatial ? "vae.spatial_downsample_factors" : "vae.temporal_downsample_factors",
+                 spatial ? "[1,2,2,2,2,1]" : "[1,1,2,2,1,1]");
+        RadBuilder builder; h3_encodings(builder);
+        auto ctx = build_ctx(); ctx.max_tok = 1000000;
+        CHECK_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
 }
 
 RAD_TEST_MAIN()

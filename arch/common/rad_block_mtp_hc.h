@@ -71,7 +71,7 @@
 
 #include "rad_block_attn_gated_fp8.h"
 #include "rad_block_hc.h"
-#include "rad_block_moe_fp8.h"
+#include "rad_block_moe_q.h"
 #include "rad_block_mtp_fp8.h"     /* mtp_draft_head_q2(): one reading of the 2-bit head */
 #include "rad_spechub.h"           /* RAD_MTP_COUPLE_*: the coupling wire */
 #include "rad_qsa.h"

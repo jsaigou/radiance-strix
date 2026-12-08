@@ -1,7 +1,3 @@
-/* NOTICE OF CHANGE (Apache-2.0 section 4(b)): this file was modified in the UNOFFICIAL fork
- * github.com/jsaigou/radiance, not by the original authors. The original project is
- * https://codeberg.org/StillDeadcode/radiance . The change is in decode_scratch(): the declare-time
- * sweep now also covers q_len (see UNOFFICIAL-FORK.md and fork-notes/01-*). */
 /* Derived from libr4d/r4d_attn_decode_h256_gqa6.hip by the libhalo rename transform (2026-10-26),
  * then ported to gfx1151; see libhalo/README.md. */
 // Halo split-KV paged decode (also the MTP-verify shape), head_dim 256, 6 queries per KV head,
@@ -1302,8 +1298,12 @@ static inline long decode_scratch_bytes(const HaloArgs* a) {
  * with "invalid argument". q_len is the band's upper bound, since the region is sized once for the
  * worst step.
  *
- * The size is the maximum over every sequence count up to max_seqs: S * splits(S) is not monotone
- * in S (the law is a closed form, so the sweep is cheap).
+ * The size is the maximum over every sequence count up to max_seqs and every q_len up to the
+ * band's bound: neither S * splits(S) nor q_len * splits(q_len) is monotone (the law is a closed
+ * form, so the sweep is cheap). q_len matters because the law switches target from 192 workgroups
+ * at q_len * gqa <= 32 to 128 above it: at gqa 8 a 4-row verify step takes more splits (and so
+ * more partials) than the band bound of 5, and sizing only at the bound refused the verify launch
+ * with RAD_E_SCRATCH.
  *
  * `row`: a token's bytes in a (block, head) page (fill_paged_row), 0 for 2 * head_dim; `rep`: the
  * launch maps each cache head onto `rep` query groups (HaloArgs::kv_rep), so the split law counts
@@ -1335,14 +1335,8 @@ static int64_t decode_scratch(const RadArgs* a, long long row = 0, int rep = 1,
         /* max_ctx feeds only the split law. Zero would pick one split and undersize the buffer for
          * a launch that later picks more, so refuse. */
         if (r.max_ctx <= 0) return HALO_NO(RAD_E_INVAL);
-        /* The sweep covers q_len as well as the sequence count. The split law is not monotone in
-         * q_len either: it targets 192 workgroups while q_len * gqa <= 32 and 128 above, so for
-         * gqa 8 a 4-row verify step (q_len 4) takes more splits than the band's upper bound (q_len 5)
-         * and needs a larger partial buffer: 4 * 192 = 768 against 5 * 128 = 640 units. Sizing at
-         * the upper bound alone left an MTP depth-3 verify step with "scratch buffer absent or too
-         * small". The law is a closed form, so the extra sweep is cheap. */
-        const int q_hi = r.q_len > 0 ? r.q_len : 1;
         int64_t worst = 0;
+        const int q_hi = r.q_len > 0 ? r.q_len : 1;
         for (int q = 1; q <= q_hi; ++q) {
             r.q_len = q;
             for (long long n = 1; n <= max_seqs; ++n) {

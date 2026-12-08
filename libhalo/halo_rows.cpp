@@ -598,7 +598,7 @@ static const RadOperandSpec oHcProject[] = {
     { "h", RAD_OPD_INOUT, 0 }, { "v", RAD_OPD_IN, 0 }, { "on", RAD_OPD_IN, 0 },
 };
 static const RadConstraint cHcProject[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_GE("n", 1), C_GE("hc", 1), C_LE("hc", 8), C_IN("dtype", "bf16"),
 };
 /* The gated residual. `hc_enter` and `hc_write` share a parameter list; `hc_read` adds the two
  * switches its operand list depends on: `inject` 0 is the final mixer and `group` 0 a read whose
@@ -609,9 +609,11 @@ static const RadParamSpec pHcPlain[] = {
 static const RadOperandSpec oHcEnter[] = {
     { "x", RAD_OPD_IN, 0 }, { "h", RAD_OPD_OUT, 0 },
 };
+/* `eps_outside` (ERNIE-5.5's 1 / (sqrt(mean) + eps)), libr4d's positionally: only 0, the default
+ * rsqrt(mean + eps), is served here. */
 static const RadParamSpec pMhcPre[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPre[] = {
     {"h", RAD_OPD_IN, 0}, {"fn", RAD_OPD_WEIGHT, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -627,7 +629,7 @@ static const RadOperandSpec oMhcPrePartial[] = {
 };
 static const RadParamSpec pMhcPreFinish[] = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("iterations"), P_F64("eps"),
-    P_F64("hc_eps"), P_INT("chunk"), P_STR("dtype"),
+    P_F64("hc_eps"), P_INT("chunk"), P_INTO("eps_outside"), P_STR("dtype"),
 };
 static const RadOperandSpec oMhcPreFinish[] = {
     {"part", RAD_OPD_IN, 0}, {"h", RAD_OPD_IN, 0}, {"scale", RAD_OPD_WEIGHT, 0},
@@ -877,6 +879,15 @@ static const RadParamSpec pGemmNt[] = {
     { "N",     RAD_P_INT, RAD_REQUIRED },
     { "K",     RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+/* gemm_nt_f32's, libr4d's positionally: `w_dtype` bf16 is refused here; f32, the default, is
+ * served. */
+static const RadParamSpec pGemmNtF32[] = {
+    { "M",       RAD_P_INT, RAD_REQUIRED },
+    { "N",       RAD_P_INT, RAD_REQUIRED },
+    { "K",       RAD_P_INT, RAD_REQUIRED },
+    { "dtype",   RAD_P_STR, RAD_REQUIRED },
+    { "w_dtype", RAD_P_STR, RAD_OPTIONAL },
 };
 static const RadOperandSpec oGemmNt[] = {
     { "a", RAD_OPD_IN,     0 },
@@ -1178,7 +1189,10 @@ static const RadOperandSpec oMoeGemmQMod4[] = {
  * (`w_scale1`). The tables divide by count, so the runs are codes, signed 6-bit scale, d, class
  * by class; everything else (params, the zero fill, `parts`, `a_order`) is `moe_gemm_q`'s. A
  * separate op because a table op's weights divide over its table operands by count alone, and an
- * operand count must not depend on a dtype string. */
+ * operand count must not depend on a dtype string. `split` completes `moe_gemm_q`'s contract: the
+ * host appends it last on a step that is one pass with a checkpoint inside it, and no row here
+ * reads it -- the cut only repartitions an expert's run, and this kernel's per-row bytes do not
+ * depend on the partition (libref's reference op takes no split either). */
 static const RadOperandSpec oMoeGemmQS2[] = {
     { "a",             RAD_OPD_IN,   0 },
     { "a_scale",       RAD_OPD_IN,   1 },
@@ -1191,6 +1205,7 @@ static const RadOperandSpec oMoeGemmQS2[] = {
     { "w_odd_scale",   RAD_OPD_WTAB, 0 },
     { "w_odd_scale1",  RAD_OPD_WTAB, 0 },
     { "y",             RAD_OPD_OUT,  0 },
+    { "split",         RAD_OPD_IN,   1 },
 };
 static const RadOperandSpec oMoeGemmQS2Mod4[] = {
     { "a",             RAD_OPD_IN,   0 },
@@ -1210,6 +1225,7 @@ static const RadOperandSpec oMoeGemmQS2Mod4[] = {
     { "w_3_scale",     RAD_OPD_WTAB, 0 },
     { "w_3_scale1",    RAD_OPD_WTAB, 0 },
     { "y",             RAD_OPD_OUT,  0 },
+    { "split",         RAD_OPD_IN,   1 },
 };
 static const RadParamSpec pMoeGather[] = {
     P_INT("M"), P_INT("n"), P_INT("top_k"), P_STR("dtype"),
@@ -1314,6 +1330,15 @@ static const RadParamSpec pQuantActFp8[] = {
     { "n",     RAD_P_INT, RAD_REQUIRED },
     { "group", RAD_P_INT, RAD_REQUIRED },
     { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+/* quant_act_fp8's, libr4d's positionally: `ue8m0` (power-of-two scales) is refused here; 0, the
+ * default, is served. */
+static const RadParamSpec pQuantActFp8Schema[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "group", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+    { "ue8m0", RAD_P_INT, RAD_OPTIONAL },
 };
 static const RadOperandSpec oQuantActFp8[] = {
     { "x",     RAD_OPD_IN,  0 },
@@ -1909,6 +1934,8 @@ static const RadParamSpec pGatedHadQuant[] = {
     P_STR("dtype"),
     P_STRO("act"),
     P_INTO("mode"),                         /* 0 = silu(a)*b, 1 = sigmoid(a)*b */
+    P_F64O("gate_cap"),                     /* SiTU's caps (docs/OPS.md); refused here when set */
+    P_F64O("up_cap"),
 };
 static const RadOperandSpec oGatedHadQuant[] = {
     { "a",     RAD_OPD_IN,  0 },
@@ -1985,6 +2012,86 @@ static const RadOperandSpec oRmsNorm[] = {
     { "y", RAD_OPD_OUT,    0 },
 };
 
+/* Inkling 2's elementwise ops, as libr4d declares them (the schemas are shared). */
+static const RadParamSpec pSituMul[] = {
+    P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("gate_cap"), P_F64O("up_cap"),
+};
+static const RadParamSpec pL2Clip[] = {
+    { "M",         RAD_P_INT, RAD_REQUIRED },
+    { "n",         RAD_P_INT, RAD_REQUIRED },
+    { "group",     RAD_P_INT, RAD_REQUIRED },
+    { "threshold", RAD_P_F64, RAD_REQUIRED },
+    { "dtype",     RAD_P_STR, RAD_REQUIRED },
+    { "floor",     RAD_P_F64, RAD_OPTIONAL },
+    { "alpha",     RAD_P_F64, RAD_OPTIONAL },
+};
+static const RadOperandSpec oL2Clip[] = {
+    { "x",         RAD_OPD_IN,     0 },
+    { "w",         RAD_OPD_WEIGHT, 1 },
+    { "positions", RAD_OPD_IN,     1 },
+    { "y",         RAD_OPD_OUT,    0 },
+};
+static const RadParamSpec pSconvRes[] = {
+    { "M",     RAD_P_INT, RAD_REQUIRED },
+    { "n",     RAD_P_INT, RAD_REQUIRED },
+    { "width", RAD_P_INT, RAD_REQUIRED },
+    { "heads", RAD_P_INT, RAD_REQUIRED },
+    { "dtype", RAD_P_STR, RAD_REQUIRED },
+};
+static const RadOperandSpec oSconvRes[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "w",            RAD_OPD_WEIGHT, 0 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "cu",           RAD_OPD_IN,     0 },
+    { "dyn",          RAD_OPD_IN,     1 },
+    { "cache_idx",    RAD_OPD_IN,     1 },
+    { "has_init",     RAD_OPD_IN,     1 },
+    { "num_accepted", RAD_OPD_IN,     1 },
+    { "y",            RAD_OPD_OUT,    0 },
+};
+static const RadOperandSpec oSconvResAdd[] = {
+    { "x",            RAD_OPD_IN,     0 },
+    { "w",            RAD_OPD_WEIGHT, 0 },
+    { "conv_state",   RAD_OPD_INOUT,  0 },
+    { "cu",           RAD_OPD_IN,     0 },
+    { "dyn",          RAD_OPD_IN,     1 },
+    { "cache_idx",    RAD_OPD_IN,     1 },
+    { "has_init",     RAD_OPD_IN,     1 },
+    { "num_accepted", RAD_OPD_IN,     1 },
+    { "y",            RAD_OPD_OUT,    0 },
+    { "add_resid",    RAD_OPD_IN,     0 },
+};
+/* Block attention residuals (halo_attn_res.hip). states is absent at n_state 0. */
+static const RadParamSpec pAttnResMix[] = {
+    P_INT("M"), P_INT("n"), P_INT("n_state"), P_INT("n_query"), P_STR("dtype"), P_F64("eps"),
+};
+static const RadOperandSpec oAttnResMix[] = {
+    { "states", RAD_OPD_IN, 1 },  { "cur", RAD_OPD_IN, 0 },   { "addend", RAD_OPD_IN, 1 },
+    { "query", RAD_OPD_WEIGHT, 0 }, { "w", RAD_OPD_WEIGHT, 1 }, { "y", RAD_OPD_OUT, 0 },
+};
+/* attn_paged_rel (Inkling 2): attn_paged's parameters and the two widths of its bias. */
+static const RadParamSpec pAttnPagedRel[] = {
+    P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"), P_INTD("block_size"), P_INT("causal"),
+    P_INT("window"), P_STR("q_dtype"), P_STR("kv_dtype"), P_F64O("scale"), P_INTO("max_ctx"),
+    P_INTO("n_head"), P_INTO("max_seqs"), P_INTO("prefill_fp8"),
+    P_INT("d_rel"), P_INT("extent"),
+};
+/* attn_paged_rel's operands: r [q_len, n_head, d_rel] and the sinks [q_len, n_head] are per-row
+ * activations, rel_proj [d_rel, extent] is a weight. */
+static const RadOperandSpec oAttnPagedRel[] = {
+    { "q",           RAD_OPD_IN,     0 },
+    { "kv_cache",    RAD_OPD_IN,     0 },
+    { "block_table", RAD_OPD_IN,     0 },
+    { "seqused",     RAD_OPD_IN,     0 },
+    { "k_descale",   RAD_OPD_IN,     1 },
+    { "v_descale",   RAD_OPD_IN,     1 },
+    { "cu_seqlens",  RAD_OPD_IN,     1 },
+    { "r",           RAD_OPD_IN,     0 },
+    { "rel_proj",    RAD_OPD_WEIGHT, 0 },
+    { "sink",        RAD_OPD_IN,     0 },
+    { "out",         RAD_OPD_OUT,    0 },
+};
+
 static const RadParamSpec pMnDtype[] = {
     { "M",     RAD_P_INT, RAD_REQUIRED },
     { "n",     RAD_P_INT, RAD_REQUIRED },
@@ -2000,8 +2107,11 @@ static const RadParamSpec pDsaPool[] = { P_INT("M"), P_INT("n"), P_INT("ratio"),
 static const RadParamSpec pMlaAttn[] = { P_INT("M"),      P_INT("latent_dim"), P_INT("heads"),
                                          P_INT("blocks"), P_INT("block_size"), P_F64("scale"),
                                          P_STR("dtype"),  P_STRO("kv_dtype") };
+/* w_stride and w_offset (ERNIE-5.5's asymmetric K|V rows), libr4d's positionally: only their
+ * defaults, 2 * head_dim and 0 (absorb) or head_dim (expand), are served here. */
 static const RadParamSpec pMlaProject[] = { P_INT("M"),          P_INT("heads"), P_INT("head_dim"),
-                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype") };
+                                            P_INT("latent_dim"), P_STR("mode"),  P_STR("dtype"),
+                                            P_INTO("w_stride"),  P_INTO("w_offset") };
 static const RadParamSpec pMlaAttnPaged[] = { P_INT("M"), P_INT("heads"), P_INT("latent_dim"),
                                               P_INT("rope_dim"), P_INT("block_size"), P_F64("scale"),
                                               P_STR("dtype") };
@@ -2248,6 +2358,10 @@ static const RadParamSpec pRope[] = {
     { "llama3_low",    RAD_P_F64, RAD_OPTIONAL },
     { "llama3_high",   RAD_P_F64, RAD_OPTIONAL },
     { "llama3_orig",   RAD_P_F64, RAD_OPTIONAL },
+    /* ERNIE-5.5's rotated tail and inverse rotation, libr4d's positionally: only 0 and 0 are
+     * served here. */
+    { "rotary_offset", RAD_P_INT, RAD_OPTIONAL },
+    { "inverse",       RAD_P_INT, RAD_OPTIONAL },
 };
 
 /* ---------------------------------------------------------------------- the vision tower */
@@ -3287,7 +3401,7 @@ static const RadOpSchema kSchemas[] = {
            "Channel-wise softmax pooling with learned position bias, BF16, normalized Hadamard, BF16, power-of-two FP8."),
     SCHEMA("dsa_query", pMnDtype, oQuantActFp8,
            "Normalized Hadamard, BF16 boundary and power-of-two E4M3 quantization per query head."),
-    SCHEMA("gemm_nt_f32", pGemmNt, oGemmNt,
+    SCHEMA("gemm_nt_f32", pGemmNtF32, oGemmNt,
            "BF16 activations times F32 weights, F32 accumulation and output; preserves routing and index gate precision."),
     SCHEMA("swiglu_step", pSwigluClamped, oGateUp,
            "min(silu(gate),limit)*clamp(up,-limit,limit); gate is the first half."),
@@ -3299,6 +3413,9 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("silu_mul", pMnDtype, oGateUp,
            "y[.., i] = silu(gate_up[.., i]) * gate_up[.., n + i]. The GATE IS THE FIRST HALF, "
             "which is the order rad-convert fuses gate_proj and up_proj in."),
+    SCHEMA("situ_mul", pSituMul, oGateUp,
+           "SiTU over a fused gate_up, the gate first: gcap * tanh(g / gcap) * sigmoid(g) * ucap * "
+           "tanh(u / ucap), the sigmoid on the raw gate. A cap of 0 leaves that side uncapped."),
     SCHEMA("gelu_mul", pMnDtype, oGateUp,
            "y[.., i] = gelu_tanh(gate_up[.., i]) * gate_up[.., n + i], the tanh approximation "
            "(gemma's gelu_pytorch_tanh), and the GATE IS THE FIRST HALF as in silu_mul. Its own "
@@ -3335,6 +3452,7 @@ static const RadOpSchema kSchemas[] = {
            "for j < freqs (times pi with `pi` 1), sines then cosines each i-major then j; y is "
            "[M, n (2 freqs + 1)]."),
     SCHEMA("sigmoid", pMnDtype, oUnary, "y = 1 / (1 + exp(-x))."),
+    SCHEMA("softmax", pMnDtype, oUnary, "Row-wise softmax with the maximum subtracted."),
     SCHEMA("relu", pMnDtype, oUnary, "y = max(x, 0)."),
     SCHEMA("silu", pMnDtype, oUnary, "y = x * sigmoid(x)."),
     SCHEMA("gelu", pMnDtype, oUnary,
@@ -3436,6 +3554,12 @@ static const RadOpSchema kSchemas[] = {
            "width), of which the grid keeps the top-left part: RADIO's cropped position embedding. "
            "Two taps an axis, the row blended first; f32, rounded once before the add. A row "
            "whose row coordinate is negative gets the learned prefix row its column names."),
+    SCHEMA("grid_embed_hw", pGridEmbedCpe, oGridEmbedCpe,
+           "x += the side x side table resampled as torch's F.interpolate(size=(grid height, "
+           "grid width), bilinear, align_corners=False) -- no antialias -- each axis onto its own "
+           "extent: Inkling 2's position embedding. Two taps an axis, the row blended first; f32, "
+           "rounded once before the add. A row whose row coordinate is negative gets the learned "
+           "prefix row its column names."),
     SCHEMA("gemm_nt_bias", pGemmBias, oGemmBias,
            "y = res + act(a @ b^T + bias), rounded to bf16 after the biased product, after the "
            "activation and after the residual -- the unfused chain's three tensors."),
@@ -3493,6 +3617,24 @@ static const RadOpSchema kSchemas[] = {
            "y[t] = sum_j w[c][j] * x[t - (width-1-j)], ple_conv at dilation one with no "
            "activation and no residual: LFM2's short convolution, whose gates the caller applies. "
            "The window, `has_init`, `cache_idx` and `num_accepted` are ple_conv's."),
+    SCHEMA("sconv_res", pSconvRes, oSconvRes,
+           "y[t][c] = (x[t][c] + sum_lag (w[c][k-1-lag] + dyn[t][c/(n/heads)][lag]) * "
+           "x[t-lag][c]) / sqrt(m*k + 1), causal_conv1d's window with the input as the residual; "
+           "m = 2 with dyn, 1 without (heads 0). The state, `has_init`, `cache_idx` and "
+           "`num_accepted` are causal_conv1d's."),
+    SCHEMA("sconv_res_add", pSconvRes, oSconvResAdd,
+           "Inkling 2 device-only fusion: y = add_resid + sconv_res(x); `y` may alias `add_resid`."),
+    SCHEMA("attn_res_mix", pAttnResMix, oAttnResMix,
+           "block attention residuals: a softmax over depth of the rms-normed states, cur + addend, "
+           "per query; the mix is rms-normed and gained by w when present."),
+    SCHEMA("attn_paged_rel", pAttnPagedRel, oAttnPagedRel,
+           "attn_paged with a relative-position bias r . rel_proj[:, d] on each score at distance "
+           "d < extent, and one sink logit per query row and head, in the maximum and the "
+           "denominator, with no value."),
+    SCHEMA("l2_clip", pL2Clip, oL2Clip,
+           "y[r][i] = x[r][i] * w[i] * min(1, threshold / (||x*w over i's group|| + 1e-6)) * tau[r], "
+           "tau = 1 + alpha * ln(max(1, (positions[r] + 1) / floor)) with positions, else 1. "
+           "floor 1 and alpha 0 by default."),
     SCHEMA("ngram_hint", pNgramHint, oNgramHint,
            "ids[s][h] = ngram_ids' hash of the n-gram ending at sequence s's NEWEST token on a "
            "draft head's pass: with `hist` the history pass's last row (the token the verify "
@@ -3693,11 +3835,11 @@ static const RadOpSchema kSchemas[] = {
            "the mean of the gated streams -- plus the per-branch write gains and, optionally, "
            "the block-scaled fp8 form of the block input and its Hadamard-rotated twin."),
     SCHEMA("hc_project", pHcProject, oHcProject,
-           "the control vector's projection (llama.cpp's `--cvec-mode project`): for each of the "
-           "hc streams of a row whose `on` flag is 1, h[s] -= scale * (h[s] . v) * v, v that "
-           "layer's unit direction -- the same v for every stream -- and scale its stored norm. A "
-           "row whose flag is 0 is neither read nor written, so an unprojected request's stream is "
-           "the stock model's."),
+           "control vector (hc >= 1): h[s] -= scale * (h[s] . v) * v for positive `on`, or "
+           "h[s] += scale * v for negative `on`, over each of the hc streams. A row whose flag is "
+           "0 is neither read nor written, so an unprojected request's stream is the stock "
+           "model's. Positive flag `sw` reads `v + (sw - 1)` (1 is `v` itself); negative `sw` "
+           "reads `v + (-sw - 1)` (-1 is `v` itself), contiguous f32."),
     SCHEMA("hc_write", pHcPlain, oHcWrite,
            "the write half: h[s] += inj[s] * y, into the UNNORMED stream."),
     SCHEMA("mtp_enter", pMtpEnter, oMtpEnter,
@@ -3930,7 +4072,7 @@ static const RadOpSchema kSchemas[] = {
            "had_quant_act_i8g's codes of the bf16 product (`out_bf16` the unrotated product), for "
            "an out projection stored rotated (dtype i8a8h). Byte-identical to gate_quant_fp8's "
            "product and had_quant_act_i8g over it."),
-    SCHEMA("quant_act_fp8", pQuantActFp8, oQuantActFp8,
+    SCHEMA("quant_act_fp8", pQuantActFp8Schema, oQuantActFp8,
            "per-(row, `group`-column) symmetric E4M3 quantisation of a token-major activation, in "
            "PLAIN ROW-MAJOR order rather than quant_act_i8's fragment order. The scale is "
            "amax/448 -- a DEQUANT multiplier, the same sense as the checkpoint's "
@@ -4766,6 +4908,49 @@ static const RadConstraint cAttnDecodeGqH256G6Bs4Bf16[] = {
     C_GE("causal", 0), C_LE("q_len", 10), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
     C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
+/* Eight and four queries per KV head, head_dim 256, paged block 4 (Qwen4-Exp's QSA layers at one
+ * rank and at four: halo_attn_paged_h256_gqa8_bs4.hip, halo_attn_paged_h256_gqa4_bs4.hip). The
+ * page is the indexer's block size (docs/QSA.md), as on the gqa12/gqa6-bs4 legs. The decode rows'
+ * `q_len` bound is `q_len * gqa <= 64`, the rows a decode workgroup holds: 8 here, 16 at gqa 4. A
+ * wider verify takes the prefill row, which serves any q_len causally -- so no q_len is unbanded.
+ *
+ * The `attn_paged_gate_quant` rows are registered here too (see attn_decode_gq_h256_gqa6_fp8kv):
+ * the units' HALO_ATTN_GQ instantiates the fused entry points beside their unfused pair, so an
+ * unregistered geometry would be reported as a band hole. Their `attn_paged_gate_had_quant` twins
+ * (`HALO_ATTN_GQ`'s ghq entries) are registered with them, as at gqa6-bs4.
+ *
+ * One macro rather than eighteen spelled-out tables: the row set is the same three kv dtypes at
+ * each ratio, and only the two bound values differ between them. */
+#define HALO_ATTN_BS4_C(NAME, G, KV, ...)                                                  \
+    static const RadConstraint NAME[] = {                                                  \
+        C_EQ("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", G), C_EQ("block_size", 4),    \
+        __VA_ARGS__, C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                        \
+    };
+HALO_ATTN_BS4_C(cAttnPrefillH256G8Bs4Fp8,  8, "fp8_e4m3", C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnPrefillH256G8Bs4I8,   8, "i8",       C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnPrefillH256G8Bs4Bf16, 8, "bf16",     C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnDecodeH256G8Bs4Fp8,   8, "fp8_e4m3", C_GE("causal", 0), C_LE("q_len", 8))
+HALO_ATTN_BS4_C(cAttnDecodeH256G8Bs4I8,    8, "i8",       C_GE("causal", 0), C_LE("q_len", 8))
+HALO_ATTN_BS4_C(cAttnDecodeH256G8Bs4Bf16,  8, "bf16",     C_GE("causal", 0), C_LE("q_len", 8))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G8Bs4Fp8,  8, "fp8_e4m3", C_GE("causal", 0), C_LE("q_len", 8),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G8Bs4I8,   8, "i8",       C_GE("causal", 0), C_LE("q_len", 8),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G8Bs4Bf16, 8, "bf16",     C_GE("causal", 0), C_LE("q_len", 8),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+HALO_ATTN_BS4_C(cAttnPrefillH256G4Bs4Fp8,  4, "fp8_e4m3", C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnPrefillH256G4Bs4I8,   4, "i8",       C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnPrefillH256G4Bs4Bf16, 4, "bf16",     C_EQ("causal", 1))
+HALO_ATTN_BS4_C(cAttnDecodeH256G4Bs4Fp8,   4, "fp8_e4m3", C_GE("causal", 0), C_LE("q_len", 16))
+HALO_ATTN_BS4_C(cAttnDecodeH256G4Bs4I8,    4, "i8",       C_GE("causal", 0), C_LE("q_len", 16))
+HALO_ATTN_BS4_C(cAttnDecodeH256G4Bs4Bf16,  4, "bf16",     C_GE("causal", 0), C_LE("q_len", 16))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G4Bs4Fp8,  4, "fp8_e4m3", C_GE("causal", 0), C_LE("q_len", 16),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G4Bs4I8,   4, "i8",       C_GE("causal", 0), C_LE("q_len", 16),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+HALO_ATTN_BS4_C(cAttnDecodeGqH256G4Bs4Bf16, 4, "bf16",     C_GE("causal", 0), C_LE("q_len", 16),
+                C_EQ("group", 128), C_IN("act", "sigmoid"))
+#undef HALO_ATTN_BS4_C
 /* The fp8_v4 and k6_v4 caches on the QSA layers' two ratios (halo_attn_paged_gqa8.hip's
  * HALO_ATTN_V4): the fp8 rows' constraints at those kv_dtype values. */
 static const RadConstraint cAttnPrefillH256G12Fp8v4[] = {
@@ -6234,6 +6419,7 @@ static const RadTunable tRmsQ8[] = {
  * cSampleChain). n_cand is bounded because the top-k's bitonic sort runs in LDS over a
  * power-of-two padding. */
 static const RadConstraint cBf16Row[]   = { C_IN("dtype", "bf16") };
+static const RadConstraint cSoftmax2[] = { C_IN("dtype", "f32"), C_EQ("n", 2) };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 static const RadConstraint cEncoderNorm[] = { C_IN("dtype", "f32"), C_GE("n", 1), C_LE("n", 4096) };
 /* bf16 rows over the byte copy, which moves four bytes a thread: an even width. */
@@ -6309,6 +6495,24 @@ static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype"
 
 /* No tunable axes. */
 #define NOTUNE nullptr, 0, nullptr
+static const RadConstraint cL2Clip[] = { C_IN("dtype", "bf16"), C_GE("group", 1) };
+static const RadConstraint cSconvRes[] = { C_IN("dtype", "bf16"), C_GE("width", 2),
+                                           C_LE("width", 8), C_GE("heads", 0) };
+static const RadConstraint cAttnResMix[] = {
+    C_GE("n_state", 0), C_LE("n_state", 15), C_GE("n_query", 1), C_LE("n_query", 4),
+    C_IN("dtype", "bf16"),
+};
+#define HALO_REL_C(NAME, G, KV)                                                                    \
+    static const RadConstraint NAME[] = {                                                          \
+        C_EQ("head_dim", 128), C_EQ("gqa", G), C_EQ("block_size", 16), C_GE("causal", 0),          \
+        C_GE("window", 0), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                          \
+    };
+HALO_REL_C(cRelG1Bf16, 1, "bf16") HALO_REL_C(cRelG1I8, 1, "i8")
+HALO_REL_C(cRelG2Bf16, 2, "bf16") HALO_REL_C(cRelG2I8, 2, "i8")
+HALO_REL_C(cRelG3Bf16, 3, "bf16") HALO_REL_C(cRelG3I8, 3, "i8")
+HALO_REL_C(cRelG4Bf16, 4, "bf16") HALO_REL_C(cRelG4I8, 4, "i8")
+HALO_REL_C(cRelG8Bf16, 8, "bf16") HALO_REL_C(cRelG8I8, 8, "i8")
+#undef HALO_REL_C
 
 /* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
  * that window's memory bandwidth without taking the compute units the other lane needs. */
@@ -6860,6 +7064,16 @@ static const RadKernelInfo kKernels[] = {
   nullptr, nullptr, halo_rad_grid_embed_cpe, nullptr, nullptr, nullptr,
   halo_shape_grid_embed_cpe },
 
+{ "grid_embed_hw_bf16", "grid_embed_hw", "elem",
+  "a learned position grid resampled half-pixel bilinear onto the grid's own height and width "
+  "(Inkling 2)",
+  "any n and side; coord [4, M] dense; one workgroup a row",
+  "bf16 x, bf16 or f32 table, i32 coord, f32 taps",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cGridEmbed), NOTUNE,
+  nullptr, nullptr, halo_rad_grid_embed_hw, nullptr, nullptr, nullptr,
+  halo_shape_grid_embed_cpe },
+
 { "grid_embed_pad_bf16", "grid_embed_pad", "elem",
   "the position grid resampled half-pixel bilinear with zero-padded off-table taps and added in "
   "(Muse's)",
@@ -6987,6 +7201,13 @@ static const RadKernelInfo kKernels[] = {
   ROW(cF32Row), NOTUNE,
   nullptr, nullptr, halo_rad_fill, nullptr, nullptr, nullptr,
   halo_shape_fill },
+
+{ "softmax2_f32", "softmax", "elem",
+  "Max-subtracted softmax over two scores", "One thread per pitched row", "f32 in and out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cSoftmax2), NOTUNE,
+  nullptr, nullptr, halo_rad_softmax2, nullptr, nullptr, nullptr,
+  halo_shape_unary },
 
 { "sigmoid_bf16", "sigmoid", "elem",
   "logistic sigmoid, grid-strided over the whole extent",
@@ -7140,6 +7361,68 @@ static const RadKernelInfo kKernels[] = {
   ROW(cBf16Row), NOTUNE,
   nullptr, nullptr, halo_rad_silu_mul, nullptr, nullptr, nullptr,
   halo_shape_silu_mul },
+{ "situ_mul_bf16", "situ_mul", "elem",
+  "SiTU gated product over a fused [M, 2n] gate_up, Inkling 2's expert activation",
+  "any n; the gate is the first half; a cap of 0 is no softcap",
+  "bf16 in and out, fp32 arithmetic",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cBf16Row), NOTUNE,
+  nullptr, nullptr, halo_rad_situ_mul, nullptr, nullptr, nullptr,
+  halo_shape_silu_mul },
+{ "l2_clip_bf16", "l2_clip", "elem",
+  "Inkling 2's per-group L2 clip with an optional scale and a position tau; one wave a (row, group)",
+  "any group size dividing n",
+  "bf16 activations and scale, i32 positions; pitched x and y, y may alias x",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cL2Clip), NOTUNE,
+  nullptr, nullptr, halo_rad_l2_clip },
+{ "sconv_res_bf16", "sconv_res", "conv",
+  "Inkling 2's short convolution with its residual and dynamic taps; one thread a channel",
+  "width up to 8, undilated; heads 0 or a count dividing n",
+  "bf16 activations, weights, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cSconvRes), NOTUNE,
+  nullptr, nullptr, halo_rad_sconv_res },
+{ "sconv_res_add_bf16", "sconv_res_add", "conv",
+  "Inkling 2's short convolution with stream residual add (`y = add_resid + sconv_res(x)`)",
+  "width up to 8, undilated; heads 0 or a count dividing n",
+  "bf16 activations, weights, add_resid, dyn and conv state; i32 cu, slots, has_init and num_accepted",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cSconvRes), NOTUNE,
+  nullptr, nullptr, halo_rad_sconv_res_add },
+{ "attn_res_mix_bf16", "attn_res_mix", "norm",
+  "block attention residuals over bf16 states, cur and addend, f32 query and gain",
+  "any M and n; one workgroup a row; depth at most 16, queries at most 4",
+  "bf16 states, cur, addend and y; f32 query and w",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
+  ROW(cAttnResMix), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_res_mix, nullptr, nullptr, nullptr,
+  halo_shape_attn_res_mix },
+/* attn_paged_rel (Inkling 2's attention, halo_attn_rel.hip): head_dim 128 at gqa 1, 2, 3, 4 and 8,
+ * bf16 or int8 cache, any window (0 is full) and causal or not. One entry per cache form picks the
+ * kernel per launch: the WMMA prefill, the packed WMMA verify, the split-KV decode, or the generic
+ * kernel for the shapes the others do not take. */
+#define HALO_REL_ROW(G, KVN, KVS, C, KVDOC)                                                        \
+{ "attn_rel_h128_gqa" #G "_" #KVN, "attn_paged_rel", "attn",                                       \
+  "paged attention with a relative-position bias and a sink logit per row; a workgroup a (row, "  \
+  "head) pair, one thread a dimension",                                                            \
+  "head_dim 128, " #G " queries per kv head, paged block 16, any q_len, varlen, any window",       \
+  "bf16 query, bf16 r, rel_proj and sinks, " KVDOC " kv cache, bf16 out, f32 math",               \
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,                                                               \
+  ROW(C), NOTUNE,                                                                                  \
+  nullptr, nullptr, halo_rad_attn_rel_h128_##KVS, halo_rad_attn_rel_scratch, nullptr, nullptr,   \
+  halo_shape_attn_paged_rel, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT },
+HALO_REL_ROW(1, bf16kv, bf16kv, cRelG1Bf16, "bf16")
+HALO_REL_ROW(1, i8kv, i8kv, cRelG1I8, "int8 (an f16 scale of K and of V per token and head)")
+HALO_REL_ROW(2, bf16kv, bf16kv, cRelG2Bf16, "bf16")
+HALO_REL_ROW(2, i8kv, i8kv, cRelG2I8, "int8 (an f16 scale of K and of V per token and head)")
+HALO_REL_ROW(3, bf16kv, bf16kv, cRelG3Bf16, "bf16")
+HALO_REL_ROW(3, i8kv, i8kv, cRelG3I8, "int8 (an f16 scale of K and of V per token and head)")
+HALO_REL_ROW(4, bf16kv, bf16kv, cRelG4Bf16, "bf16")
+HALO_REL_ROW(4, i8kv, i8kv, cRelG4I8, "int8 (an f16 scale of K and of V per token and head)")
+HALO_REL_ROW(8, bf16kv, bf16kv, cRelG8Bf16, "bf16")
+HALO_REL_ROW(8, i8kv, i8kv, cRelG8I8, "int8 (an f16 scale of K and of V per token and head)")
+#undef HALO_REL_ROW
 
 { "gelu_mul_bf16", "gelu_mul", "elem",
   "gelu-gated product over a fused [M, 2n] gate_up",
@@ -8385,6 +8668,239 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   nullptr, nullptr,
   nullptr, nullptr, halo_fuse_attn_paged_gate_had_quant },
 
+/* Qwen4-Exp's QSA layers over 4-token pages: eight queries per KV head at one rank
+ * (halo_attn_paged_h256_gqa8_bs4.hip) and four at four ranks (halo_attn_paged_h256_gqa4_bs4.hip).
+ * Before these rows the plan resolved no attention band at all at this geometry -- 11 device bands
+ * at head_dim 256, gqa 8, block_size 4, every q_len -- since the block-16 gqa8 rows do not match
+ * the page and no gqa4 row matched at 4. See cAttnPrefillH256G8Bs4Fp8 for the bounds. */
+{ "attn_prefill_h256_gqa8_bs4_fp8kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 8 queries per kv head, paged block 4, varlen",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G8Bs4Fp8), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa8_bs4_fp8, halo_rad_attn_prefill_h256_gqa8_bs4_scratch, nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_prefill_h256_gqa8_bs4_bf16kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 8 queries per kv head, paged block 4, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G8Bs4Bf16), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa8_bs4_bf16, halo_rad_attn_prefill_h256_gqa8_bs4_scratch, nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_prefill_h256_gqa8_bs4_i8", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 8 queries per kv head, paged block 4, varlen",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G8Bs4I8), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa8_bs4_i8, halo_rad_attn_prefill_h256_gqa8_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_h256_gqa8_bs4_fp8kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 8 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G8Bs4Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa8_bs4_fp8, halo_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_decode_h256_gqa8_bs4_bf16kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 8 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G8Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa8_bs4_bf16, halo_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_decode_h256_gqa8_bs4_i8", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 8 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G8Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa8_bs4_i8, halo_rad_attn_decode_h256_gqa8_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_gq_h256_gqa8_bs4_fp8kv", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa8_bs4_fp8kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, fp8-e4m3 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G8Bs4Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa8_bs4_fp8, halo_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged_gate_quant, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_gq_h256_gqa8_bs4_bf16kv", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa8_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G8Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa8_bs4_bf16, halo_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged_gate_quant, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_gq_h256_gqa8_bs4_i8", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa8_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G8Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa8_bs4_i8, halo_rad_attn_decode_h256_gqa8_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_ghq_h256_gqa8_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_gq_h256_gqa8_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G8Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_ghq_h256_gqa8_bs4_bf16, halo_rad_attn_decode_h256_gqa8_bs4_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_had_quant },
+
+{ "attn_decode_ghq_h256_gqa8_bs4_i8", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_gq_h256_gqa8_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G8Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_ghq_h256_gqa8_bs4_i8, halo_rad_attn_decode_h256_gqa8_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_had_quant },
+
+/* ...and the same at the four-rank ratio (halo_attn_paged_h256_gqa4_bs4.hip), whose decode band is
+ * twice as wide (q_len <= 16). */
+{ "attn_prefill_h256_gqa4_bs4_fp8kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 4 queries per kv head, paged block 4, varlen",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G4Bs4Fp8), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa4_bs4_fp8, halo_rad_attn_prefill_h256_gqa4_bs4_scratch, nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_prefill_h256_gqa4_bs4_bf16kv", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 4 queries per kv head, paged block 4, varlen",
+  "bf16 query, bf16 kv cache, bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G4Bs4Bf16), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa4_bs4_bf16, halo_rad_attn_prefill_h256_gqa4_bs4_scratch, nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_prefill_h256_gqa4_bs4_i8", "attn_paged", "attn",
+  "paged causal attention, query-tiled (prefill / chunked prefill)",
+  "head_dim 256, 4 queries per kv head, paged block 4, varlen",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_PREFILL,
+  ROW(cAttnPrefillH256G4Bs4I8), NOTUNE,
+  nullptr, nullptr, halo_rad_attn_prefill_h256_gqa4_bs4_i8, halo_rad_attn_prefill_h256_gqa4_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_h256_gqa4_bs4_fp8kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 4 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, fp8-e4m3 kv cache with per-(seq,head) descales, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G4Bs4Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa4_bs4_fp8, halo_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_decode_h256_gqa4_bs4_bf16kv", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 4 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, bf16 kv cache, bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G4Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa4_bs4_bf16, halo_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged },
+
+{ "attn_decode_h256_gqa4_bs4_i8", "attn_paged", "attn",
+  "paged attention, causal or not, split-KV (decode / speculative verify / draft block)",
+  "head_dim 256, 4 queries per kv head, paged block 4, q_len*gqa <= 64, no window",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeH256G4Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_h256_gqa4_bs4_i8, halo_rad_attn_decode_h256_gqa4_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr },
+
+{ "attn_decode_gq_h256_gqa4_bs4_fp8kv", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa4_bs4_fp8kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, fp8-e4m3 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G4Bs4Fp8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa4_bs4_fp8, halo_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged_gate_quant, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_gq_h256_gqa4_bs4_bf16kv", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa4_bs4_bf16kv's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, bf16 kv cache, bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G4Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa4_bs4_bf16, halo_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr,
+  halo_shape_attn_paged_gate_quant, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_gq_h256_gqa4_bs4_i8", "attn_paged_gate_quant", "attn",
+  "paged split-KV decode attention with the output gate and the fp8 quantiser in the merge",
+  "attn_decode_h256_gqa4_bs4_i8's geometry; gate_quant_fp8 over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, E4M3 codes with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G4Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_gq_h256_gqa4_bs4_i8, halo_rad_attn_decode_h256_gqa4_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_quant },
+
+{ "attn_decode_ghq_h256_gqa4_bs4_bf16kv", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_gq_h256_gqa4_bs4_bf16kv's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, bf16 kv cache, bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G4Bs4Bf16), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_ghq_h256_gqa4_bs4_bf16, halo_rad_attn_decode_h256_gqa4_bs4_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_had_quant },
+
+{ "attn_decode_ghq_h256_gqa4_bs4_i8", "attn_paged_gate_had_quant", "attn",
+  "paged split-KV decode attention with the output gate and the rotated int8 quantiser in the merge",
+  "attn_decode_gq_h256_gqa4_bs4_i8's geometry; gate_had_quant_i8g over the merged (token, head) rows: "
+  "sigmoid only, group 128, the gate 16-byte aligned with a pitch of 8, the codes 8-byte aligned",
+  "bf16 query, i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 gated out, int8 codes of its width-128 Hadamard with an f32 scale per 128 columns",
+  RAD_DOMAIN_DEVICE, HALO_PRIO_ATTN_DECODE,
+  ROW(cAttnDecodeGqH256G4Bs4I8), ROW(tAttnSplit), nullptr,
+  nullptr, nullptr, halo_rad_attn_decode_ghq_h256_gqa4_bs4_i8, halo_rad_attn_decode_h256_gqa4_bs4_i8_scratch,
+  nullptr, nullptr,
+  nullptr, nullptr, halo_fuse_attn_paged_gate_had_quant },
+
 /* The fp8_v4 and k6_v4 caches on Flash-Next's QSA layers: gqa12 at one and two ranks, gqa6 with
  * 4-token pages at four. A token's row is 400 bytes (E4M3 K, int4 V, f16 group scales) or 352
  * (int6 K, int4 V); the layouts are RAD_KVQ_*'s (abi/rad_builder.h). */
@@ -9003,7 +9519,8 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 { "gdn_conv_recurrent_update_had_k128_v128_bf16", "gdn_conv_recurrent_update_had", "gdn",
   "gdn_conv_recurrent_update_k128_v128_bf16 followed by had_quant_act_i8g over its bf16 `o`, two "
   "launches behind one op (libr4d folds the quantiser into the update's epilogue)",
-  "as gdn_conv_recurrent_update_k128_v128_bf16; int8 codes; group 128",
+  "as gdn_conv_recurrent_update_k128_v128_bf16; int8 codes at group 128, or 256 for IQ8R's "
+  "(one scale per two value heads, had_quant_act_iq8r's)",
   "as gdn_conv_recurrent_update_k128_v128_bf16, the codes had_quant_act_i8g's over `o`: the "
   "pair's bytes by construction",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
@@ -9070,13 +9587,14 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
   halo_shape_hc_write },
 
 { "hc_project_bf16", "hc_project", "norm",
-  "control vector: h[s] -= scale * (h[s] . v) * v where the row's flag is on",
-  "any M, any n, hc 2..8",
+  "control vector: project (on > 0) or add (on < 0) over hc streams",
+  "any M, any n, hc 1..8",
   "bf16 stream, f32 direction, i32 switch",
   RAD_DOMAIN_DEVICE, HALO_PRIO_ONLY,
   ROW(cHcProject), NOTUNE,
   nullptr, nullptr, halo_rad_hc_project, nullptr, nullptr, nullptr,
-  halo_shape_hc_project },
+  halo_shape_hc_project, nullptr, nullptr,
+  RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD },
 
 { "mtp_enter_bf16", "mtp_enter", "norm",
   "MTP head entry: two norms, a per-sub-stream fc and one broadcast fc",
@@ -12031,15 +12549,20 @@ HALO_WIN_TREE_PAIR(512, 4) HALO_WIN_TREE_PAIR(512, 8)
 
 /* ================================================================================== the exports */
 
+#ifndef HALO_BUILD_TARGET
+#define HALO_BUILD_TARGET "gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152"
+#endif
+
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "libhalo",
     "0.1.0",
-    "the Strix Halo (gfx1151, RDNA 3.5) kernel library: paged and dense attention, gated "
-    "delta net, all-reduce over P2P or a host-memory mailbox, skinny and tiled quantised "
-    "GEMM, and the rotate-and-quantise fusions; op schemas, row names and stored weight "
+    "the RDNA 3 / 3.5 (gfx11) WMMA kernel library, tuned on Strix Halo and Navi 31: paged and dense "
+    "attention, gated delta net, all-reduce over P2P or a host-memory mailbox, skinny and tiled "
+    "quantised GEMM, and the rotate-and-quantise fusions; op schemas, row names and stored weight "
     "layouts shared with libr4d",
-    "gfx1151",
+    /* This build's code-object targets, spelled as `RadDeviceProps::arch` (see libr3d's kInfo). */
+    HALO_BUILD_TARGET,
 };
 
 /* halo_record_dispatches' log, read by halo_emit (halo_emit.h). */
@@ -12059,19 +12582,18 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info(void) { return &kInfo; }
 
-/* libhalo serves Strix Halo only, and on it is preferred over libr3d, which serves the whole
- * gfx11 family: with no --kernels list the loader takes libhalo.so ahead of libr3d.so (file-name
- * order) and the first library with a row supplies an op. On a machine with no gfx1151 the
- * loader would already leave the device rows out (no code object fits), but the library would
- * still load and, coming first, fix the schema of every op it declares. Declining here keeps it
- * out entirely, so another RDNA3 card gets libr3d alone.
+/* libhalo serves the gfx11 family, and on it is preferred over libr3d: with no --kernels list the
+ * loader takes libhalo.so ahead of libr3d.so (file-name order) and the first library with a row
+ * supplies an op. On a machine with no gfx11 card the loader would already leave the device rows
+ * out (no code object fits), but the library would still load and, coming first, fix the schema of
+ * every op it declares. Declining here keeps it out entirely.
  *
- * The test reads the KFD topology (gfx_target_version 110501 is gfx1151) rather than asking a
- * runtime, which open must not initialise. KFD lists only the cards the process may open, so a
- * container without /dev/kfd sees the CPU node alone. With no gfx1151 listed, or no topology at
- * all, the library declines: rad-convert and the other tools resolve kernels without the
- * engine's code-object check, and a library for an absent card would choose the stored form of
- * every weight it has a row for. */
+ * The test reads the KFD topology (gfx_target_version 110000..119999 is the gfx11 family, as in
+ * libr3d) rather than asking a runtime, which open must not initialise. KFD lists only the cards
+ * the process may open, so a container without /dev/kfd sees the CPU node alone. With no gfx11
+ * card listed, or no topology at all, the library declines: rad-convert and the other tools
+ * resolve kernels without the engine's code-object check, and a library for an absent card would
+ * choose the stored form of every weight it has a row for. */
 extern "C" int rad_plugin_open(void) {
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
@@ -12085,7 +12607,8 @@ extern "C" int rad_plugin_open(void) {
         char key[64];
         unsigned long long v = 0;
         while (std::fscanf(f, "%63s %llu", key, &v) == 2)
-            if (!std::strcmp(key, "gfx_target_version") && v == 110501ull) halo = true;
+            if (!std::strcmp(key, "gfx_target_version") && v >= 110000ull && v < 120000ull)
+                halo = true;
         std::fclose(f);
     }
     closedir(d);

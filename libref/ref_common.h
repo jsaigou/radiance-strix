@@ -132,6 +132,8 @@ static inline float ld_dt(uint32_t dt, const void* p, int64_t i) {
         case RAD_F8E5M2: return fp8e5m2_to_f32(((const uint8_t*)p)[i]);
         case RAD_I8:     return (float)((const int8_t*)p)[i];
         case RAD_U8:     return (float)((const uint8_t*)p)[i];
+        case RAD_I4R:    return (float)((const uint8_t*)p)[i];   /* a cache row's bytes */
+        case RAD_I6R:    return (float)((const uint8_t*)p)[i];
         case RAD_BOOL:   return ((const uint8_t*)p)[i] ? 1.0f : 0.0f;
         case RAD_I16:    return (float)((const int16_t*)p)[i];
         case RAD_U16:    return (float)((const uint16_t*)p)[i];
@@ -193,6 +195,8 @@ static inline void st_dt(uint32_t dt, void* p, int64_t i, float v) {
          * of failure this plugin must catch. */
         case RAD_I8:     ((int8_t*)p)[i]   = (int8_t)sat_round(v, -128.0f, 127.0f); break;
         case RAD_U8:     ((uint8_t*)p)[i]  = (uint8_t)sat_round(v, 0.0f, 255.0f); break;
+        case RAD_I4R:    ((uint8_t*)p)[i]  = (uint8_t)sat_round(v, 0.0f, 255.0f); break;
+        case RAD_I6R:    ((uint8_t*)p)[i]  = (uint8_t)sat_round(v, 0.0f, 255.0f); break;
         case RAD_BOOL:   ((uint8_t*)p)[i] = v != 0.0f ? 1u : 0u; break;
         case RAD_I16:    ((int16_t*)p)[i]  = (int16_t)sat_round(v, -32768.0f, 32767.0f); break;
         case RAD_U16:    ((uint16_t*)p)[i] = (uint16_t)sat_round(v, 0.0f, 65535.0f); break;
@@ -254,15 +258,51 @@ static inline void st_int(uint32_t dt, void* p, int64_t i, int64_t v) {
  * The GEMM family reads one element per FLOP, so the switch above would dominate its cost. These
  * let a caller resolve the dtype once at the top of the op. */
 template <uint32_t DT> struct Cvt;
-template <> struct Cvt<RAD_F32>    { static inline float ld(const void* p, int64_t i) { return ((const float*)p)[i]; } };
-template <> struct Cvt<RAD_F16>    { static inline float ld(const void* p, int64_t i) { return f16_to_f32(((const uint16_t*)p)[i]); } };
-template <> struct Cvt<RAD_BF16>   { static inline float ld(const void* p, int64_t i) { return bf16_to_f32(((const uint16_t*)p)[i]); } };
-template <> struct Cvt<RAD_F8E4M3> { static inline float ld(const void* p, int64_t i) { return fp8e4m3_lut(((const uint8_t*)p)[i]); } };
-template <> struct Cvt<RAD_I8>     { static inline float ld(const void* p, int64_t i) { return (float)((const int8_t*)p)[i]; } };
-template <> struct Cvt<RAD_I32>    { static inline float ld(const void* p, int64_t i) { return (float)((const int32_t*)p)[i]; } };
-template <> struct Cvt<RAD_I4>     { static inline float ld(const void* p, int64_t i) { return w4_code(p, i); } };
-template <> struct Cvt<RAD_I2>     { static inline float ld(const void* p, int64_t i) { return w2_code(p, i); } };
-template <> struct Cvt<RAD_FP4E2M1>  { static inline float ld(const void* p, int64_t i) { return mxfp4_code(p, i); } };
+template <> struct Cvt<RAD_F32> {
+    static inline float ld(const void* p, int64_t i) {
+        return ((const float*)p)[i];
+    }
+};
+template <> struct Cvt<RAD_F16> {
+    static inline float ld(const void* p, int64_t i) {
+        return f16_to_f32(((const uint16_t*)p)[i]);
+    }
+};
+template <> struct Cvt<RAD_BF16> {
+    static inline float ld(const void* p, int64_t i) {
+        return bf16_to_f32(((const uint16_t*)p)[i]);
+    }
+};
+template <> struct Cvt<RAD_F8E4M3> {
+    static inline float ld(const void* p, int64_t i) {
+        return fp8e4m3_lut(((const uint8_t*)p)[i]);
+    }
+};
+template <> struct Cvt<RAD_I8> {
+    static inline float ld(const void* p, int64_t i) {
+        return (float)((const int8_t*)p)[i];
+    }
+};
+template <> struct Cvt<RAD_I32> {
+    static inline float ld(const void* p, int64_t i) {
+        return (float)((const int32_t*)p)[i];
+    }
+};
+template <> struct Cvt<RAD_I4> {
+    static inline float ld(const void* p, int64_t i) {
+        return w4_code(p, i);
+    }
+};
+template <> struct Cvt<RAD_I2> {
+    static inline float ld(const void* p, int64_t i) {
+        return w2_code(p, i);
+    }
+};
+template <> struct Cvt<RAD_FP4E2M1> {
+    static inline float ld(const void* p, int64_t i) {
+        return mxfp4_code(p, i);
+    }
+};
 
 /* ------------------------------------------------------------------ the ranged key
  *
@@ -337,7 +377,9 @@ static inline int64_t laststride(const RadTensor* t) {
 }
 
 static inline float ldt(const RadTensor* t, int64_t off) { return ld_dt(t->dtype, t->data, off); }
-static inline void  stt(const RadTensor* t, int64_t off, float v) { st_dt(t->dtype, t->data, off, v); }
+static inline void  stt(const RadTensor* t, int64_t off, float v) {
+    st_dt(t->dtype, t->data, off, v);
+}
 
 /* `v` rounded through a store and load of dtype `dt`, as an unfused pair rounds the tensor between
  * them. Whole-byte dtypes only. */
@@ -427,7 +469,8 @@ static inline int p_enum(const RadArgs* a, const char* k, const char* const* nam
 #define RAD_REF_TRY(expr) do { int _s = (expr); if (_s < 0) return _s; } while (0)
 
 /* quant_act_i8g's rule for one row of `n` (ref_gen.cpp): returns the scale (amax/127, 1 for an
- * all-zero row) and writes the codes rint(clamp(x * (1/scale), +-127)) to `code`, which may be `x`. */
+ * all-zero row) and writes the codes rint(clamp(x * (1/scale), +-127)) to `code`, which may be
+ * `x`. */
 float ref_q8_row(const float* x, int64_t n, float* code);
 
 static inline const RadTensor* t_in(const RadArgs* a, int i) { return rad_arg_in(a, i); }
@@ -566,13 +609,27 @@ static inline bool pow2(int64_t v) { return v > 0 && (v & (v - 1)) == 0; }
  * One group of the block-scaled 8-bit quantisers (constants explained at ref_quant.cpp's
  * quant_act_fp8): `v(i)` for i < n is the group's values and `top` the largest code, 448 for E4M3
  * and 127 for int8. The codes clamp(v(i) / scale, +-top) go to q[qb + i * qs] in q's dtype (int8
- * rounded to nearest even), and the scale amax / top (1 for an all-zero group) is returned. */
+ * rounded to nearest even), and the scale amax / top (or power-of-two ceil when `ue8m0`, 1 for
+ * an all-zero group) is returned. */
+static inline float ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f; /* FLT_MIN -> normal exponent >= 1 */
+    uint32_t bits = 0;
+    std::memcpy(&bits, &raw, 4);
+    uint32_t e = (bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u);
+    if (e > 0x7f000000u) e = 0x7f000000u; /* max finite E8M0 exponent 254 (2^127) */
+    float sc = 1.0f;
+    std::memcpy(&sc, &e, 4);
+    return sc;
+}
+
 template <class V>
 static inline float q8_group(const V& v, int64_t n, float top, const RadTensor* q, int64_t qb,
-                             int64_t qs) {
+                             int64_t qs, bool ue8m0 = false) {
     float amax = 0.0f;
     for (int64_t i = 0; i < n; ++i) { const float m = std::fabs(v(i)); if (m > amax) amax = m; }
-    const float sc  = amax > 0.0f ? amax * (1.0f / top) : 1.0f;
+    const float sc = amax > 0.0f
+        ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
+        : 1.0f;
     const float inv = 1.0f / sc;
     for (int64_t i = 0; i < n; ++i) {
         float c = v(i) * inv;

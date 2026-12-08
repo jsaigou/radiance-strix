@@ -28,8 +28,8 @@ using namespace ref;
 
 /* ------------------------------------------------------------------ router_topk */
 /* Softmax over all n_expert logits, then the top_k by probability, then (with `norm`) renormalise
- * the kept weights to sum to one. Softmax-then-select is the order Mixtral, Qwen3 and every model in
- * scope use; selecting first would be a different router. */
+ * the kept weights to sum to one. Softmax-then-select is the order Mixtral, Qwen3 and every
+ * model in scope use; selecting first would be a different router. */
 int ref_router_topk(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *lg = &a->t[0], *ids = &a->t[1], *w = &a->t[2];
@@ -220,7 +220,8 @@ int ref_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
     }
 
     /* The pair over the logits the GEMM just wrote. Every parameter the pair reads is a parameter
-     * of this op, under the same name -- the fused lists are unions, so `a`'s list passes through. */
+     * of this op, under the same name -- the fused lists are unions, so `a`'s list passes
+     * through. */
     const RadTensor t6[] = { a->t[3], a->t[4], a->t[5], a->t[6], a->t[7], a->t[8] };
     const RadArgs   fa{ t6, 6, a->p, a->n_p, nullptr, 0, nullptr, a->rank, a->world_size };
     return ref_router_topk_scatter(&fa, s);
@@ -455,26 +456,6 @@ static int cb_codes(const RadTensor& w, int64_t n, int64_t k, CbTensor* out) {
     return 1;
 }
 
-/* NVFP4's codes are e2m1 nibbles (sign bit 3, magnitude index in bits 0-2 of {0, 0.5, 1, 1.5, 2,
- * 3, 4, 6}) read through this table as a u4 codebook, so one tile serves both forms. Code 8 is
- * negative zero, which contributes zero either way. */
-static const float kE2m1Table[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-                                      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
-
-/* An NVFP4 expert's codes: the plain e2m1 plane, two codes a byte with element k in nibble k & 1
- * (rad_load_bits), row-major with a row every K / 2 bytes. A plain plane needs no joining. */
-static int cb_fp4(const RadTensor& w, int64_t n, int64_t k, CbTensor* out) {
-    if (w.dtype != RAD_FP4E2M1 || w.rank < 2 || w.shape[0] < n || w.shape[1] < k || !w.data ||
-        k % 2 || w.stride[1] != 1)
-        return RAD_E_DTYPE;
-    out->t = w;
-    std::memcpy(out->tab, kE2m1Table, sizeof kE2m1Table);
-    out->cols = k;
-    out->row_bytes = k / 2;
-    out->bits = 4;
-    return 1;
-}
-
 /* An expert's scales beside joined codes: the scale times the level above it. */
 struct CbScale {
     Scales s;
@@ -632,7 +613,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         }
         if (quant) {
             CbTensor ct;
-            const int jc = cf.fp4 ? cb_fp4(we[(size_t)e], n, k, &ct) : cb_codes(we[(size_t)e], n, k, &ct);
+            const int jc = cb_codes(we[(size_t)e], n, k, &ct);
             if (jc < 0) return jc;
             if (e == 0 && jc > 0) {
                 codebook = true;
@@ -845,7 +826,8 @@ int ref_moe_gemm_w4a8(const RadArgs* a, RadStream) {
     if (p_int(a, "N", N) != N || p_int(a, "K", K) != K) return RAD_E_SHAPE;
 
     const int64_t n_even = (n_expert + 1) / 2, n_odd = n_expert / 2;
-    if (W->rank < 3 || W->shape[0] < n_even || W->shape[1] < N || W->shape[2] < K) return RAD_E_SHAPE;
+    if (W->rank < 3 || W->shape[0] < n_even || W->shape[1] < N || W->shape[2] < K)
+        return RAD_E_SHAPE;
     if (WS->rank < 3 || WS->shape[0] < n_even || WS->shape[1] < N || WS->shape[2] < K / 128)
         return RAD_E_SHAPE;
     if (n_odd > 0) {
@@ -900,12 +882,14 @@ int ref_moe_gemm_w4a8(const RadArgs* a, RadStream) {
                 if (e4m3) {
                     float dot = 0.f;
                     for (int64_t k = 0; k < 128; ++k)
-                        dot += fp8e4m3_to_f32(ap8[(size_t)src * a_ld + k0 + k]) * w4_code(wrow, k0 + k);
+                        dot += fp8e4m3_to_f32(ap8[(size_t)src * a_ld + k0 + k]) * w4_code(wrow,
+                            k0 + k);
                     term = dot * asr[b] * wscale;
                 } else {
                     int32_t sub = 0;
                     for (int64_t k = 0; k < 128; ++k)
-                        sub += (int32_t)ap[(size_t)src * a_ld + k0 + k] * (int32_t)w4_code(wrow, k0 + k);
+                        sub += (int32_t)ap[(size_t)src * a_ld + k0 + k] * (int32_t)w4_code(wrow,
+                            k0 + k);
                     term = (float)sub * asr[b] * wscale;
                 }
                 acc += term;
@@ -918,13 +902,14 @@ int ref_moe_gemm_w4a8(const RadArgs* a, RadStream) {
 
 /* ------------------------------------------------------------------ moe_gemm_w4a4 */
 /* moe_gemm_q dtype w4a4: y[i, :] = a[sorted_tok[i] / top_k, :] @ w[e(i)]^T. Both the activation and
- * the experts are two's-complement int4 (nibbles, -8..7) packed two per byte; the activation carries
- * one f32 scale per (row, 128 of K), each expert one bf16 scale per (row, 128 of K); the output is
- * bf16 in sorted order. The experts are two tables by parity (the even in `w` / `w_scale`, the odd in
- * `w_odd` / `w_odd_scale`, expert e at entry e/2 of class e%2). Each 128-block accumulates its raw
- * product sum in i32 (exact: both codes widen to int8), then folds (sub * a_scale) * w_scale in f32
- * in ascending block order -- the exact arithmetic and order the libr3d kernel runs, so the two agree
- * bit for bit. A row no expert owns (a dropped slot) is left as the caller set it. */
+ * the experts are two's-complement int4 (nibbles, -8..7) packed two per byte; the activation
+ * carries one f32 scale per (row, 128 of K), each expert one bf16 scale per (row, 128 of K); the
+ * output is bf16 in sorted order. The experts are two tables by parity (the even in `w` /
+ * `w_scale`, the odd in `w_odd` / `w_odd_scale`, expert e at entry e/2 of class e%2). Each
+ * 128-block accumulates its raw product sum in i32 (exact: both codes widen to int8), then folds
+ * (sub * a_scale) * w_scale in f32 in ascending block order -- the exact arithmetic and order
+ * the libr3d kernel runs, so the two agree bit for bit. A row no expert owns (a dropped slot) is
+ * left as the caller set it. */
 int ref_moe_gemm_w4a4(const RadArgs* a, RadStream) {
     if (!have(a, 9)) return RAD_E_INVAL;
     const RadTensor* A   = &a->t[0];
@@ -955,7 +940,8 @@ int ref_moe_gemm_w4a4(const RadArgs* a, RadStream) {
     if (p_int(a, "N", N) != N || p_int(a, "K", K) != K) return RAD_E_SHAPE;
 
     const int64_t n_even = (n_expert + 1) / 2, n_odd = n_expert / 2;
-    if (W->rank < 3 || W->shape[0] < n_even || W->shape[1] < N || W->shape[2] < K) return RAD_E_SHAPE;
+    if (W->rank < 3 || W->shape[0] < n_even || W->shape[1] < N || W->shape[2] < K)
+        return RAD_E_SHAPE;
     if (WS->rank < 3 || WS->shape[0] < n_even || WS->shape[1] < N || WS->shape[2] < K / 128)
         return RAD_E_SHAPE;
     if (n_odd > 0) {
@@ -969,7 +955,8 @@ int ref_moe_gemm_w4a4(const RadArgs* a, RadStream) {
     if (M <= 0 || numel(AS) < ar * (K / 128) || numel(ST) < T || numel(OF) < n_expert + 1)
         return RAD_E_SHAPE;
 
-    const int64_t a_ld  = A->rank >= 2 ? A->stride[0] / 2 : K / 2;   // BYTES per activation row (K int4 = K/2 bytes)
+    // BYTES per activation row (K int4 = K/2 bytes)
+    const int64_t a_ld  = A->rank >= 2 ? A->stride[0] / 2 : K / 2;
     const int64_t y_ld  = Y->rank >= 2 ? Y->stride[0] : N;
     const int64_t w_ld  = W->stride[1];                 // nibbles per weight row
     const int64_t ws_ld = WS->stride[1];                // scales per weight row
@@ -1188,10 +1175,10 @@ int ref_row_topk_merge(const RadArgs* a, RadStream) {
 }
 
 /* ------------------------------------------------------------------ pair_argmax */
-/* The top-1 of a gathered pair plane as a proposal: one id per row at the output's pitch, so a block
- * drafter's per-position picks land contiguous in the token buffer it verifies. `pairs` holds `n`
- * (int32 id, f32 value) pairs per row, a negative id being a pad; largest value wins, ties to the
- * lower id, matching an argmax over the unsharded row.
+/* The top-1 of a gathered pair plane as a proposal: one id per row at the output's pitch, so a
+ * block drafter's per-position picks land contiguous in the token buffer it verifies. `pairs` holds
+ * `n` (int32 id, f32 value) pairs per row, a negative id being a pad; largest value wins, ties to
+ * the lower id, matching an argmax over the unsharded row.
  *
  * Not row_topk_merge with R = 1: a rank sending R = 1 sends 8 bytes, which a row-interleaved
  * all_gather of 16-byte words cannot carry, so ranks send R >= 2 and this takes the top-1 of all

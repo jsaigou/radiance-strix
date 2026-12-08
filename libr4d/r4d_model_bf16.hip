@@ -20,15 +20,18 @@
 // No fusion: fused forms such as `rmsnorm_add` are separate entry points the architecture plugin
 // selects (spec §2.3).
 //
-// Entry points return a negative code rather than throwing, as in r4d_gemm_fp8a8.hip.
+// Entry points return a negative code rather than throwing, as in r4d_gemm_i8a8.hip.
 
 #include "r4d.h"
 #include "r4d_args.h"
 #include "r4d_emit.h"
 #include "r4d_common.h"
 #include "rad_yarn.h"
+#include "r4d_softmax2.h"
 #include "r4d_fp8_wmma.h"
 #include "r4d_chain.h"
+#include "r4d_kv_i4r.h"
+#include "rad_kv_i4r.h"   /* rad_kv_i4r_rot_mask: the rotated int4 cache's ablation switch */
 
 #include <algorithm>
 #include <cmath>
@@ -400,6 +403,30 @@ __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
     }
 }
 
+// ref_add / ref_mul over int32 (a drafter's ids and positions), computed as libref computes them:
+// each operand read as f32, the f32 sum (or product), `div` applied to that rounded back to int32,
+// then st_dt's integer store -- round to nearest even, saturate to [-2^31, 2^31 - 1], NaN to 0.
+// Not a wrapping integer add: identical to one while |a|, |b| and |a + b| stay below 2^24.
+__device__ __forceinline__ float i32_sat_round(float v) {
+    if (v != v) return 0.0f;
+    const float r = rintf(v);
+    return r < -0x1p31f ? -0x1p31f : (r > 0x1p31f ? 0x1p31f : r);
+}
+__global__ __launch_bounds__(kThreads) void binary_i32_kernel(
+    const int32_t* __restrict__ a, const int32_t* __restrict__ b, int32_t* y, uint32_t n,
+    uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, float div, uint64_t total) {
+    for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
+         t += (uint64_t)gridDim.x * kThreads) {
+        const uint64_t m = t / n;
+        const uint32_t i = (uint32_t)(t - m * n);
+        const float u = (float)a[m * a_ld + i], v = (float)b[m * b_ld + i];
+        float r = mul ? u * v : u + v;
+        if (div != 1.0f) r = i32_sat_round(r) / div;
+        const float q = i32_sat_round(r);
+        y[m * y_ld + i] = q >= 0x1p31f ? INT32_MAX : (int32_t)q;
+    }
+}
+
 // ref_mul_weight over an f32 weight (a layer scale kept f32): y = x * w, one row of n elements
 // broadcast down the rows, or with `w_step` 0 one element for the whole op.
 __global__ __launch_bounds__(kThreads) void mul_wf32_kernel(
@@ -509,6 +536,44 @@ __global__ __launch_bounds__(kThreads) void r4dchain_logit_softcap_f32(
 static uint32_t softcap_blocks_per_row(int n) {
     uint32_t b = (uint32_t)((n + kThreads * 8 - 1) / (kThreads * 8));
     return b < 1 ? 1 : (b > 64 ? 64 : b);
+}
+
+// ---------------------------------------------------------------------------- multimax
+// ERNIE-5.5 piecewise polynomial logit activation evaluated in f32:
+//   y = x + t0*ReLU(r0 - x) + t1*ReLU(x - r1) + t2*ReLU(r2 - x)^2 + t3*ReLU(x - r3)^2
+// Safe when y aliases x (in-place).
+static __device__ __forceinline__ float multimax_ld(const float* p, uint32_t i) { return p[i]; }
+static __device__ __forceinline__ float multimax_ld(const uint16_t* p, uint32_t i) {
+    return bf16_to_f32(p[i]);
+}
+static __device__ __forceinline__ void multimax_st(float* p, uint32_t i, float v) { p[i] = v; }
+static __device__ __forceinline__ void multimax_st(uint16_t* p, uint32_t i, float v) {
+    p[i] = f32_to_bf16(v);
+}
+
+template <class T>
+__global__ __launch_bounds__(kThreads) void multimax_kernel(
+    const T* x, const void* __restrict__ r_ptr, uint32_t r_dt,
+    const void* __restrict__ t_ptr, uint32_t t_dt,
+    T* y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    auto ld4 = [](const void* p, uint32_t dt, int i) -> float {
+        return dt == RAD_F32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
+    };
+    const float r0 = ld4(r_ptr, r_dt, 0), r1 = ld4(r_ptr, r_dt, 1);
+    const float r2 = ld4(r_ptr, r_dt, 2), r3 = ld4(r_ptr, r_dt, 3);
+    const float t0 = ld4(t_ptr, t_dt, 0), t1 = ld4(t_ptr, t_dt, 1);
+    const float t2 = ld4(t_ptr, t_dt, 2), t3 = ld4(t_ptr, t_dt, 3);
+    const uint32_t m = blockIdx.x;
+    const T* xr = x + (size_t)m * x_ld;
+    T* yr = y + (size_t)m * y_ld;
+    for (uint32_t i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads) {
+        const float v = multimax_ld(xr, i);
+        const float d0 = fmaxf(0.0f, r0 - v);
+        const float d1 = fmaxf(0.0f, v - r1);
+        const float d2 = fmaxf(0.0f, r2 - v);
+        const float d3 = fmaxf(0.0f, v - r3);
+        multimax_st(yr, i, v + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3);
+    }
 }
 
 // ---------------------------------------------------------------------------- scale
@@ -633,10 +698,10 @@ __device__ __forceinline__ int rope_comp(int mode, uint32_t i, const int* sec, i
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t head_dim,              \
     uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj, float theta,         \
     float rscale, uint32_t row_pitch, int mode, int s0, int s1, int s2, int n_sec,               \
-    uint32_t plane, RadYarn yarn, RadLlama3 l3
+    uint32_t plane, RadYarn yarn, RadLlama3 l3, uint32_t rot_off, int inverse
 #define R4D_ROPE_ARGS                                                                            \
     qkv, pos, head_dim, n_rope_heads, rot, nfreq, den, gptj, theta, rscale, row_pitch, mode, s0, \
-    s1, s2, n_sec, plane, yarn, l3
+    s1, s2, n_sec, plane, yarn, l3, rot_off, inverse
 __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
     const uint32_t m = blockIdx.x;
     const uint32_t half = rot / 2;
@@ -647,7 +712,7 @@ __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
     for (uint32_t t = threadIdx.x + blockIdx.y * kThreads; t < n_rope_heads * half;
          t += kThreads * gridDim.y) {
         const uint32_t h = t / half, i = t % half;
-        uint16_t* __restrict__ hd = qkv + (size_t)m * row_pitch + (size_t)h * head_dim;
+        uint16_t* __restrict__ hd = qkv + (size_t)m * row_pitch + (size_t)h * head_dim + rot_off;
         float inv = 1.0f / powf(theta, (float)(2 * i) / (float)den);
         float p = p0;
         if (plane) {
@@ -667,6 +732,7 @@ __device__ __forceinline__ void rope_body(R4D_ROPE_PARAMS) {
         float c, s;
         sincosf(ang, &s, &c);
         if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+        if (inverse) s = -s;
         const uint32_t i0 = gptj ? 2 * i : i;
         const uint32_t i1 = gptj ? 2 * i + 1 : i + half;
         const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
@@ -695,7 +761,8 @@ __global__ __launch_bounds__(kThreads) void rope_rows_kernel(
     uint16_t* __restrict__ qkv, const int32_t* __restrict__ pos, uint32_t M,
     uint32_t head_dim, uint32_t n_rope_heads, uint32_t rot, uint32_t nfreq, int den, int gptj,
     float theta, float rscale, uint32_t row_pitch,
-    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3) {
+    int mode, int s0, int s1, int s2, int n_sec, uint32_t plane, RadYarn yarn, RadLlama3 l3,
+    uint32_t rot_off, int inverse) {
     const uint32_t half = rot / 2;
     const uint32_t rpb = kThreads / half;                 // rows a block; half <= kThreads
     const uint32_t m = blockIdx.x * rpb + threadIdx.x / half, i = threadIdx.x % half;
@@ -720,11 +787,12 @@ __global__ __launch_bounds__(kThreads) void rope_rows_kernel(
     float c, s;
     sincosf(ang, &s, &c);
     if (yarn.factor != 0.0f) { c *= yarn.magnitude; s *= yarn.magnitude; }
+    if (inverse) s = -s;
     const uint32_t i0 = gptj ? 2 * i : i;
     const uint32_t i1 = gptj ? 2 * i + 1 : i + half;
     uint16_t* __restrict__ row = qkv + (size_t)m * row_pitch;
     for (uint32_t h = 0; h < n_rope_heads; ++h) {
-        uint16_t* __restrict__ hd = row + (size_t)h * head_dim;
+        uint16_t* __restrict__ hd = row + (size_t)h * head_dim + rot_off;
         const float x0 = bf16_to_f32(hd[i0]), x1 = bf16_to_f32(hd[i1]);
         hd[i0] = f32_to_bf16(x0 * c - x1 * s);
         hd[i1] = f32_to_bf16(x0 * s + x1 * c);
@@ -991,6 +1059,69 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
 
+// The rotated int4 / int6 store (abi/rad_kv_i4r.h, r4d_kv_i4r.h; BITS 4 or 6): a workgroup of two
+// waves a (token, head), wave 0 rotating and quantising the head's K, wave 1 its V, each into its
+// half of the token's row (rad_kvr_row_bytes: the nibbles of K and V, at 6 bits their high pairs,
+// K's f16 scale, V's). No LDS and no barrier: a wave holds its whole head, HD / 32 values a lane.
+// A padding row's waves return before any exchange, uniformly. The bytes are rad_kvr_quant's.
+//
+// STREAMED: the row goes to the host mirror's block always and to the ring slot `res[block]` names
+// when that is in [0, slots), as kv_store_streamed_i8_kernel writes it; a slot past the id space
+// stores nothing.
+template <int HD, int BITS, int STREAMED>
+__device__ __forceinline__ void kv_store_i4r_body(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot) {
+    constexpr int VPL = HD / 32;
+    const uint32_t t = blockIdx.x, h = blockIdx.y;
+    const int lane = (int)(threadIdx.x & 31u), half = (int)(threadIdx.x >> 5);
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= blocks) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    const uint16_t* src = half ? v + (size_t)t * v_ld : k + (size_t)t * k_ld;
+    src += (size_t)h * HD + (size_t)lane * VPL;
+    float x[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) x[j] = bf16_to_f32(src[j]);
+    constexpr size_t row = (size_t)HD * BITS / 4 + 4;
+    const int rot_h = (rot >> half) & 1;
+    if constexpr (STREAMED) {
+        const size_t brow = (size_t)kv_heads * block_size * row;
+        const size_t o = ((size_t)h * block_size + off) * row;
+        const int32_t sl = res[blk];
+        r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h, host + (size_t)blk * brow + o,
+                                      (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * brow + o
+                                                                        : nullptr);
+    } else {
+        r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h,
+                                      kv + (((size_t)blk * kv_heads + h) * block_size + off) * row,
+                                      nullptr);
+    }
+}
+#define R4D_KVR_PARAMS                                                                           \
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,                              \
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host,                                 \
+    uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,                     \
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot
+#define R4D_KVR_ARGS k, v, slot, kv, res, host, kv_heads, block_size, blocks, slots, k_ld, v_ld, nrm, \
+                     rot
+template <int HD, int BITS, int STREAMED>
+__global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
+    kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
+}
+template <int HD, int BITS, int STREAMED>
+__global__ __launch_bounds__(64) void r4dchain_kv_store_i4r(R4D_KVR_PARAMS) {
+    r4d_chain_wait();
+    kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
+    r4d_chain_done();
+}
+#undef R4D_KVR_ARGS
+#undef R4D_KVR_PARAMS
+
 }  // namespace
 
 // ================================================================================ entry points
@@ -998,7 +1129,6 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
 // Pitches are in elements; 0 means tight. Pointers are bf16 except the index arrays, which are i32
 // (the core's derived buffers are all i32, core/sched/batch.cpp).
 
-/* The plugin entry and r4d.h's long-stream entry share this body. */
 static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd, int n_vocab,
                                   int vocab_off, int x_ld, float mult, RadStream stream,
                                   bool chain = false) {
@@ -1010,12 +1140,6 @@ static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd,
                     (const int32_t*)tok, (const uint16_t*)wte,
                     (uint16_t*)x, (uint32_t)n_embd, (int32_t)n_vocab, (int32_t)vocab_off,
                     (uint32_t)x_ld, mult) == RAD_OK ? 0 : -4;
-}
-
-extern "C" int r4d_embed_lookup_bf16(long tok, long wte, long x, int M, int n_embd, int n_vocab,
-                                     int vocab_off, int x_ld, long stream) {
-    return embed_lookup_bf16_emit(tok, wte, x, M, n_embd, n_vocab, vocab_off, x_ld, 1.0f,
-                                  (RadStream)(uintptr_t)stream);
 }
 
 /* The quad walk when width, pitch and both bases allow its 4- and 8-byte accesses (a bf16 quad is
@@ -1037,13 +1161,6 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
     return rc == RAD_OK ? 0 : -4;
 }
 
-extern "C" int r4d_embed_lookup_bf16_scaled(long tok, long wte, long x, int M, int n_embd,
-                                           int n_vocab, int vocab_off, int x_ld, float scale,
-                                           long stream) {
-    return embed_lookup_bf16_emit(tok, wte, x, M, n_embd, n_vocab, vocab_off, x_ld, scale,
-                                  (RadStream)(uintptr_t)stream);
-}
-
 static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src_rows,
                                  int x_ld, int y_ld, RadStream stream, bool chain = false) {
     if (!x || !idx || !y) return -1;
@@ -1055,12 +1172,6 @@ static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src
                     (const uint16_t*)x, (const int32_t*)idx,
                     (uint16_t*)y, (uint32_t)n, (int32_t)src_rows,
                     (uint32_t)x_ld, (uint32_t)y_ld) == RAD_OK ? 0 : -4;
-}
-
-extern "C" int r4d_gather_rows_bf16(long x, long idx, long y, int M, int n, int src_rows,
-                                    int x_ld, int y_ld, long stream) {
-    return gather_rows_bf16_emit(x, idx, y, M, n, src_rows, x_ld, y_ld,
-                                 (RadStream)(uintptr_t)stream);
 }
 
 /* Byte rows. `n`, `x_ld` and `y_ld` are in bytes here and divided down to uchar4 inside. */
@@ -1077,12 +1188,6 @@ static int gather_rows_u8_emit(long x, long idx, long y, int M, int n, int src_r
                     (uint32_t)(x_ld / 4), (uint32_t)(y_ld / 4)) == RAD_OK ? 0 : -4;
 }
 
-extern "C" int r4d_gather_rows_u8(long x, long idx, long y, int M, int n, int src_rows,
-                                  int x_ld, int y_ld, long stream) {
-    return gather_rows_u8_emit(x, idx, y, M, n, src_rows, x_ld, y_ld,
-                               (RadStream)(uintptr_t)stream);
-}
-
 static int scatter_rows_u8_emit(long v, long idx, long x, int M, int n, int dst_rows,
                                 int v_ld, int x_ld, RadStream stream) {
     if (!v || !idx || !x) return -1;
@@ -1094,12 +1199,6 @@ static int scatter_rows_u8_emit(long v, long idx, long x, int M, int n, int dst_
                     (const uchar4*)v, (const int32_t*)idx, (uchar4*)x,
                     (uint32_t)(n / 4), (int32_t)dst_rows,
                     (uint32_t)(v_ld / 4), (uint32_t)(x_ld / 4)) == RAD_OK ? 0 : -4;
-}
-
-extern "C" int r4d_scatter_rows_u8(long v, long idx, long x, int M, int n, int dst_rows,
-                                   int v_ld, int x_ld, long stream) {
-    return scatter_rows_u8_emit(v, idx, x, M, n, dst_rows, v_ld, x_ld,
-                                (RadStream)(uintptr_t)stream);
 }
 
 
@@ -1149,18 +1248,11 @@ __global__ __launch_bounds__(256) void rmsnorm_short_kernel(
 // `w_f32` selects an f32 or bf16 gain; a null `w` is a gain of one. `mult` scales the row before
 // its single rounding.
 /* `chain`: the chained form, at decode heights (r4d_rad_rmsnorm passes the row's resolved
- * parameter; every other caller none). `rows_form`: the caller declared `rmsnorm_rows` and the
- * short-row form may be taken (rmsnorm_short_kernel); every other caller keeps rmsnorm_kernel. */
+ * parameter). `rows_form`: the caller declared `rmsnorm_rows` and the short-row form may be taken
+ * (rmsnorm_short_kernel); every other caller keeps rmsnorm_kernel. */
 static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, float wadd,
                                float mult, int w_f32, int x_ld, int y_ld, long stream,
-                               bool chain, bool rows_form = false);
-extern "C" int r4d_rmsnorm_mult_bf16(long x, long w, long y, int M, int n, float eps, float wadd,
-                                     float mult, int w_f32, int x_ld, int y_ld, long stream) {
-    return rmsnorm_mult_launch(x, w, y, M, n, eps, wadd, mult, w_f32, x_ld, y_ld, stream, false);
-}
-static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, float wadd,
-                               float mult, int w_f32, int x_ld, int y_ld, long stream,
-                               bool chain, bool rows_form) {
+                               bool chain, bool rows_form = false) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
@@ -1204,12 +1296,6 @@ static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, 
 #undef R4D_RN
 #undef R4D_RN_T
     return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-/* The unscaled form (mult = 1 is exact). */
-extern "C" int r4d_rmsnorm_bf16(long x, long w, long y, int M, int n, float eps, float wadd,
-                                int w_f32, int x_ld, int y_ld, long stream) {
-    return r4d_rmsnorm_mult_bf16(x, w, y, M, n, eps, wadd, 1.0f, w_f32, x_ld, y_ld, stream);
 }
 
 // The weightless norm. Unlike rmsnorm it is not templated on width: rmsnorm's width is pinned to
@@ -1265,10 +1351,6 @@ static int sigmoid_emit(long x, long y, int M, int n, int x_ld, int y_ld, long s
     else       R4D_SIG(sigmoid_kernel);
 #undef R4D_SIG
     return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-extern "C" int r4d_sigmoid_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
-    return sigmoid_emit(x, y, M, n, x_ld, y_ld, stream, false);
 }
 
 // ---------------------------------------------------------------------------- fill
@@ -1328,11 +1410,6 @@ static int logit_softcap_bf16_emit(long x, long y, int M, int n, float cap,
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r4d_logit_softcap_bf16(long x, long y, int M, int n, float cap,
-                                      int x_ld, int y_ld, long stream) {
-    return logit_softcap_bf16_emit(x, y, M, n, cap, x_ld, y_ld, stream, false);
-}
-
 static int logit_softcap_f32_emit(long x, long y, int M, int n, float cap,
                                   int x_ld, int y_ld, long stream, bool chain) {
     if (!x || !y) return -1;
@@ -1347,11 +1424,6 @@ static int logit_softcap_f32_emit(long x, long y, int M, int n, float cap,
                        (const float*)x, (float*)y, (uint32_t)n, cap,
                        (uint32_t)x_ld, (uint32_t)y_ld);
     return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-extern "C" int r4d_logit_softcap_f32(long x, long y, int M, int n, float cap,
-                                     int x_ld, int y_ld, long stream) {
-    return logit_softcap_f32_emit(x, y, M, n, cap, x_ld, y_ld, stream, false);
 }
 
 extern "C" int r4d_scale_bf16(long x, long s, uint32_t s_dt, long y, int M, int n,
@@ -1385,10 +1457,6 @@ static int silu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, lon
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r4d_silu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream) {
-    return silu_mul_emit(gu, y, M, n, gu_ld, y_ld, stream, false);
-}
-
 // GELU-gated product, the gemma FFN activation. Same shape and gate order as silu_mul; tanh GELU to
 // match ref_gelu_mul's act_gelu_tanh.
 static int gelu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream,
@@ -1407,31 +1475,22 @@ static int gelu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, lon
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r4d_gelu_mul_bf16(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream) {
-    return gelu_mul_emit(gu, y, M, n, gu_ld, y_ld, stream, false);
-}
-
-// `n_rope_heads` is n_head + n_head_kv: the Q heads and the K heads of a fused projection, or just
-// the one buffer's heads when q and k are separate tensors (which is what the gated block does).
-extern "C" int r4d_rope_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads,
-                             int rot, int gptj, float theta, float rscale, int row_pitch,
-                             long stream) {
-    return r4d_rope_mc_bf16(qkv, pos, M, head_dim, n_rope_heads, rot, rot, gptj, theta, rscale,
-                            row_pitch, 0, nullptr, 0, 0, stream);
-}
-
-// The single launch of rope_kernel. `yarn` with factor 0 is the plain rotary (the YaRN blend
-// returns the frequency unchanged and no magnitude is applied), and so is `l3` with factor 0 (Llama
-// 3's scaling, after YaRN's, which no caller combines with it). `den` is the ladder width (`rot`
-// for `rotary`, `head_dim` for `head`); the plain entry passes `rot`.
+// The single launch of rope_kernel. `n_rope_heads` is n_head + n_head_kv (the Q and K heads of a
+// fused projection) or just one buffer's heads when q and k are separate tensors. `yarn` with
+// factor 0 is the plain rotary (the YaRN blend returns the frequency unchanged and no magnitude is
+// applied), and so is `l3` with factor 0 (Llama 3's scaling, after YaRN's, which no caller combines
+// with it). `den` is the ladder width (`rot` for `rotary`, `head_dim` for `head`). `mode` 2 is
+// mrope, 3 imrope, 4 axial, `sec[0..n_sec)` the sections and `plane` the component pitch of `pos`;
+// plane 0 is the one-component rotary.
 static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot, int den,
                        int gptj, float theta, float rscale, int row_pitch, int mode,
                        const int* sec, int n_sec, int plane, RadYarn yarn, long stream,
                        int nfreq = -1, RadLlama3 l3 = RadLlama3{}, bool rows_form = false,
-                       bool chain = false) {
+                       bool chain = false, int rot_off = 0, int inverse = 0) {
     if (!qkv || !pos) return -1;
     if (M <= 0 || head_dim <= 0 || n_rope_heads <= 0) return -2;
     if (rot <= 0 || rot > head_dim || (rot & 1)) return -3;
+    if (rot_off < 0 || rot_off + rot > head_dim) return -3;
     if (n_sec < 0 || n_sec > 3 || (n_sec && !sec)) return -3;
     if (!row_pitch) row_pitch = n_rope_heads * head_dim;
     const uint32_t pairs = (uint32_t)n_rope_heads * (uint32_t)(rot / 2);
@@ -1448,7 +1507,8 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
                            (hipStream_t)stream, (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)M,
                            (uint32_t)head_dim, (uint32_t)n_rope_heads, (uint32_t)rot,
                            (uint32_t)nfreq, (int)den, gptj, theta, rscale, (uint32_t)row_pitch, mode,
-                           s0, s1, s2, n_sec, (uint32_t)plane, yarn, l3);
+                           s0, s1, s2, n_sec, (uint32_t)plane, yarn, l3, (uint32_t)rot_off,
+                           inverse);
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
 #define R4D_ROPE(K_)                                                                             \
@@ -1456,21 +1516,11 @@ static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads
                        (uint16_t*)qkv, (const int32_t*)pos, (uint32_t)head_dim,                  \
                        (uint32_t)n_rope_heads, (uint32_t)rot, (uint32_t)nfreq, (int)den, gptj,   \
                        theta, rscale, (uint32_t)row_pitch, mode, s0, s1, s2, n_sec,              \
-                       (uint32_t)plane, yarn, l3)
+                       (uint32_t)plane, yarn, l3, (uint32_t)rot_off, inverse)
     if (chain) R4D_ROPE(r4dchain_rope);
     else       R4D_ROPE(rope_kernel);
 #undef R4D_ROPE
     return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-// The multi-component form: `mode` 2 mrope, 3 imrope, 4 axial, `sec[0..n_sec)` the sections and
-// `plane` the component pitch of `pos`; plane 0 is the one-component rotary above.
-extern "C" int r4d_rope_mc_bf16(long qkv, long pos, int M, int head_dim, int n_rope_heads,
-                                int rot, int den, int gptj, float theta, float rscale,
-                                int row_pitch, int mode, const int* sec, int n_sec, int plane,
-                                long stream) {
-    return rope_launch(qkv, pos, M, head_dim, n_rope_heads, rot, den, gptj, theta, rscale,
-                       row_pitch, mode, sec, n_sec, plane, RadYarn{}, stream);
 }
 
 static int kv_store_emit(long k, long v, long slot, long kv, int M, int head_dim, int kv_heads,
@@ -1480,7 +1530,7 @@ static int kv_store_emit(long k, long v, long slot, long kv, int M, int head_dim
     if (M <= 0 || head_dim <= 0 || kv_heads <= 0 || block_size <= 0 || n_blocks <= 0) return -2;
     if (!k_ld) k_ld = kv_heads * head_dim;
     if (!v_ld) v_ld = kv_heads * head_dim;
-    /* The fp8 cache is a separate entry point (r4d_kv_store_fp8), selected by --kv-cache-dtype. */
+    /* The fp8 cache is its own entry, kv_store_fp8_emit, chosen by the kv-cache dtype. */
 #define R4D_KVS(K_)                                                                              \
     hipLaunchKernelGGL(K_, dim3((uint32_t)M), dim3(kThreads), 0, (hipStream_t)stream,            \
                        (const uint16_t*)k, (const uint16_t*)v, (const int32_t*)slot,             \
@@ -1490,13 +1540,6 @@ static int kv_store_emit(long k, long v, long slot, long kv, int M, int head_dim
     else       R4D_KVS(kv_store_kernel);
 #undef R4D_KVS
     return hipGetLastError() == hipSuccess ? 0 : -4;
-}
-
-extern "C" int r4d_kv_store_bf16(long k, long v, long slot, long kv, int M, int head_dim,
-                                 int kv_heads, int block_size, int n_blocks,
-                                 int k_ld, int v_ld, long stream) {
-    return kv_store_emit(k, v, slot, kv, M, head_dim, kv_heads, block_size, n_blocks, k_ld, v_ld,
-                         stream, false);
 }
 
 // bf16 k and v in, E4M3 cache out. `k_scale` and `v_scale` are the reader's descales, so this
@@ -1518,13 +1561,6 @@ static int kv_store_fp8_emit(long k, long v, long slot, long kv, int M, int head
                     (uint8_t*)kv, (uint32_t)head_dim, (uint32_t)kv_heads,
                     (uint32_t)block_size, (uint32_t)n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
                     1.0f / k_scale, 1.0f / v_scale) == RAD_OK ? 0 : -4;
-}
-
-extern "C" int r4d_kv_store_fp8(long k, long v, long slot, long kv, int M, int head_dim,
-                                int kv_heads, int block_size, int n_blocks,
-                                int k_ld, int v_ld, float k_scale, float v_scale, long stream) {
-    return kv_store_fp8_emit(k, v, slot, kv, M, head_dim, kv_heads, block_size, n_blocks,
-                             k_ld, v_ld, k_scale, v_scale, (RadStream)(uintptr_t)stream);
 }
 
 // ================================================================================ logits_gemm
@@ -2167,6 +2203,10 @@ extern "C" int r4d_rad_scatter_rows_bf16(const RadArgs* a, RadStream stream) {
                                 stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
+extern "C" int r4d_rad_softmax2(const RadArgs* a, RadStream stream) {
+    return launch_softmax2_f32(a, stream);
+}
+
 /* ------------------------------------------------------------------ cast (bf16 -> bf16) */
 /* A strided row copy, which is what `cast` reduces to when both ends are the same dtype. A
  * drafter conditioned on the trunk's intermediate hidden states must copy rows out of the residual
@@ -2316,7 +2356,7 @@ extern "C" int r4d_rad_add_rmsnorm(const RadArgs* a, RadStream s) {
     const float eps  = (float)r4d_getf(a, "eps", 1e-6);
     const float wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
-    /* rmsnorm's width, from the same table (see r4d_rmsnorm_mult_bf16) */
+    /* rmsnorm's width, from the same table (see rmsnorm_mult_launch) */
     const int thr = r4d_act_threads((int)M, (int)n);
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
@@ -2370,14 +2410,16 @@ extern "C" int r4d_rad_rmsnorm_p(const RadArgs* a, RadStream s) {
 
 enum { BI_A = 0, BI_B, BI_Y };
 
-/* Both rows of each op share this: every operand bf16, or (add_f32) every operand f32. */
+/* Every row of each op shares this: every operand bf16, or (add_f32) every operand f32, or
+ * (add_i32) every operand int32. */
 static int binary(const RadArgs* a, int mul, RadStream s) {
     const RadTensor* A = r4d_opt(a, BI_A);
     const RadTensor* B = r4d_opt(a, BI_B);
     const RadTensor* Y = r4d_opt(a, BI_Y);
     if (!A || !B || !Y) return R4D_NO(RAD_E_INVAL);
     const bool f32 = Y->dtype == RAD_F32;
-    const uint32_t dt = f32 ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
+    const bool i32 = Y->dtype == RAD_I32;
+    const uint32_t dt = f32 ? (uint32_t)RAD_F32 : i32 ? (uint32_t)RAD_I32 : (uint32_t)RAD_BF16;
     if (A->dtype != dt || B->dtype != dt || Y->dtype != dt) return R4D_NO(RAD_E_DTYPE);
     /* `div` is add's alone (mul's schema has none); 0 and non-finite values are refused, as libref
      * refuses them. */
@@ -2405,6 +2447,15 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
         if (b_ld == 0) return R4D_NO(RAD_E_STRIDE);   /* 0 means broadcast; a real pitch cannot be 0 */
     }
 
+    if (i32) {
+        const uint64_t total = (uint64_t)M * (uint64_t)n;
+        const uint64_t blocks = std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u);
+        hipLaunchKernelGGL(binary_i32_kernel, dim3((uint32_t)blocks), dim3(kThreads), 0,
+                           (hipStream_t)s, (const int32_t*)A->data, (const int32_t*)B->data,
+                           (int32_t*)Y->data, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,
+                           (uint32_t)y_ld, mul, (float)div, total);
+        return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
+    }
     if (f32) {
         const uint64_t total = (uint64_t)M * (uint64_t)n;
         const uint64_t blocks = std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u);
@@ -2559,6 +2610,44 @@ extern "C" int r4d_rad_logit_softcap(const RadArgs* a, RadStream s) {
         : logit_softcap_f32_emit(r4d_addr(x), r4d_addr(y), (int)M, (int)n, cap,
                                  (int)x_ld, (int)y_ld, (long)(uintptr_t)s, ch);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* ------------------------------------------------------------------ multimax */
+
+extern "C" int r4d_rad_multimax(const RadArgs* a, RadStream s) {
+    const RadTensor* x = r4d_opt(a, 0);
+    const RadTensor* r = r4d_opt(a, 1);
+    const RadTensor* t = r4d_opt(a, 2);
+    const RadTensor* y = r4d_opt(a, 3);
+    if (!x || !r || !t || !y) return R4D_NO(RAD_E_INVAL);
+    const bool leg_bf16 = (x->dtype == RAD_BF16) && (y->dtype == RAD_BF16);
+    const bool leg_f32  = (x->dtype == RAD_F32)  && (y->dtype == RAD_F32);
+    if (!leg_bf16 && !leg_f32) return R4D_NO(RAD_E_DTYPE);
+    if ((r->dtype != RAD_F32 && r->dtype != RAD_BF16) ||
+        (t->dtype != RAD_F32 && t->dtype != RAD_BF16))
+        return R4D_NO(RAD_E_DTYPE);
+    if (r4d_numel(r) != 4 || r4d_numel(t) != 4 || !r4d_contig(r) || !r4d_contig(t))
+        return R4D_NO(RAD_E_SHAPE);
+
+    const long long n = r4d_geti_or(a, "n", r4d_dim(y, (int)y->rank - 1));
+    if (n <= 0) return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, My = 0;
+    const long long x_ld = r4d_rows_pitch(x, n, &M);
+    const long long y_ld = r4d_rows_pitch(y, n, &My);
+    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
+
+    const dim3 grid((uint32_t)M, softcap_blocks_per_row((int)n));
+    if (leg_f32) {
+        hipLaunchKernelGGL(multimax_kernel<float>, grid, dim3(kThreads), 0, (hipStream_t)s,
+                           (const float*)x->data, r->data, r->dtype, t->data, t->dtype,
+                           (float*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+    } else {
+        hipLaunchKernelGGL(multimax_kernel<uint16_t>, grid, dim3(kThreads), 0, (hipStream_t)s,
+                           (const uint16_t*)x->data, r->data, r->dtype, t->data, t->dtype,
+                           (uint16_t*)y->data, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld);
+    }
+    return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ scale */
@@ -2725,13 +2814,19 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
     if (!rad_llama3_valid(l3) || (l3.factor != 0.0f && yarn.factor != 0.0f))
         return R4D_NO(RAD_E_INVAL);
     if (l3.factor != 0.0f && (mc == 4 || multi)) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long rot_off = r4d_geti_or(a, "rotary_offset", 0);
+    const long long inverse = r4d_geti_or(a, "inverse", 0);
+    if (inverse != 0 && inverse != 1) return R4D_NO(RAD_E_INVAL);
+    if (rot_off < 0 || rot_off + rot > head_dim) return R4D_NO(RAD_E_SHAPE);
+    if (den == head_dim && rot < head_dim && rot_off != 0) return R4D_NO(RAD_E_SHAPE);
     /* The Q and K heads rotate; the trailing V heads do not. */
     long long rot_l = rot, nfreq = rot / 2;
     if (den == head_dim && rot < head_dim && !multi && !gptj && mc == 0) rot_l = head_dim;
     return rope_launch(r4d_addr(qkv), r4d_addr(pos), (int)Mp, (int)head_dim,
                        (int)(n_head + n_head_kv), (int)rot_l, (int)den, gptj, theta, rscale,
                        (int)pitch, mc, sec, n_sec, plane, yarn, (long)(uintptr_t)s,
-                       (int)nfreq, l3, rows_form, r4d_geti_or(a, "chain", 0) != 0 && Mp <= 64) == 0
+                       (int)nfreq, l3, rows_form, r4d_geti_or(a, "chain", 0) != 0 && Mp <= 64,
+                       (int)rot_off, (int)inverse) == 0
         ? RAD_OK
         : RAD_E_DEVICE;
 }
@@ -2851,9 +2946,12 @@ extern "C" int r4d_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
  * host mirror `host`. Both are one block a row of the same byte pitch. State faults are guarded,
  * not refused (see kv_store_streamed_kernel). */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream);
+static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed);
 extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
     const RadTensor* kvt = r4d_opt(a, 3);
     if (kvt && kvt->dtype == RAD_I8) return kv_store_streamed_i8(a, stream);
+    if (kvt && (kvt->dtype == RAD_I4R || kvt->dtype == RAD_I6R))
+        return kv_store_i4r_launch(a, stream, true);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g);
     if (rc != RAD_OK) return rc;
@@ -2932,6 +3030,61 @@ static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld,
                     (uint32_t)v_ld) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The rotated int4 / int6 store, plain and streamed (abi/rad_kv_i4r.h): the cache's last extent is a
+ * token's row of rad_kvr_row_bytes (head_dim + 4, 1.5 head_dim + 4); head_dim 64, 128 or 256. Two
+ * waves a (token, head). The streamed form takes the residency map and the host mirror as
+ * kv_store_streamed_i8 does. */
+static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed) {
+    const RadTensor* kvt = r4d_opt(a, KS_CACHE);
+    const int bits = kvt ? rad_kvr_bits(kvt->dtype) : 0;
+    if (!bits) return R4D_NO(RAD_E_DTYPE);
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g, 4 * bits, 4);   /* head_dim * bits / 4 + 4 */
+    if (rc != RAD_OK) return rc;
+    if (g.head_dim != 64 && g.head_dim != 128 && g.head_dim != 256) return R4D_NO(RAD_E_SHAPE);
+    const RadTensor* res  = streamed ? r4d_opt(a, 4) : nullptr;
+    const RadTensor* host = streamed ? r4d_opt(a, 5) : nullptr;
+    long long blocks = g.n_blocks;
+    const long long slots = g.kv->shape[0];
+    if (streamed) {
+        if (!res || !host) return R4D_NO(RAD_E_INVAL);
+        if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
+        if (host->dtype != RAD_U8 || !r4d_contig(host) || host->rank != 2)
+            return R4D_NO(RAD_E_STRIDE);
+        const long long row = g.kv_heads * g.block_size * rad_kvr_row_bytes(g.head_dim, bits);
+        blocks = host->shape[0];
+        if (blocks <= 0 || slots <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
+        if (host->shape[1] != row || host->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
+        if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
+    }
+    const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
+    const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+    /* The host's 1 / sqrtf(head_dim), so the device multiplies by the same f32 (rad_kv_i4r_norm). */
+    const float nrm = 1.0f / sqrtf((float)g.head_dim);
+    const bool chain = !streamed && r4d_geti_or(a, "chain", 0) != 0 && g.T <= 64;
+#define R4D_KVR_E(KER, HD, ST)                                                                   \
+    (bits == 6 ? R4D_KVR_E2(KER, HD, 6, ST) : R4D_KVR_E2(KER, HD, 4, ST))
+#define R4D_KVR_E2(KER, HD, B, ST)                                                               \
+    R4D_EMIT(stream, (KER<HD, B, ST>), dim3((uint32_t)g.T, (uint32_t)g.kv_heads), dim3(64), 0,   \
+             (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),                     \
+             (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),                           \
+             (const int32_t*)(res ? r4d_addr(res) : 0), (uint8_t*)(host ? r4d_addr(host) : 0),   \
+             (uint32_t)g.kv_heads, (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots,    \
+             (uint32_t)k_ld, (uint32_t)v_ld, nrm, rad_kv_i4r_rot_mask())
+#define R4D_KVR_HD(HD)                                                                           \
+    (streamed ? R4D_KVR_E(kv_store_i4r_kernel, HD, 1)                                            \
+              : chain ? R4D_KVR_E(r4dchain_kv_store_i4r, HD, 0) : R4D_KVR_E(kv_store_i4r_kernel, HD, 0))
+    const int erc = g.head_dim == 64 ? R4D_KVR_HD(64) : g.head_dim == 128 ? R4D_KVR_HD(128)
+                                                                         : R4D_KVR_HD(256);
+#undef R4D_KVR_HD
+#undef R4D_KVR_E2
+#undef R4D_KVR_E
+    return erc == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+extern "C" int r4d_rad_kv_store_i4r(const RadArgs* a, RadStream stream) {
+    return kv_store_i4r_launch(a, stream, false);
 }
 
 /* ------------------------------------------------------------------ logits_gemm

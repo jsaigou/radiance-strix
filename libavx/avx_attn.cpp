@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <vector>
 #include "rad_yarn.h"
+#include "rad_kv_i4r.h"
 
 using namespace avx;
 
@@ -112,6 +113,14 @@ static inline void kv_i8_put(void* cache, int64_t row, int64_t head_dim, int hal
 }
 static inline bool kv_i8_shape(const RadTensor* kv, int64_t head_dim) {
     return kv->rank == 4 && kv->shape[3] == 2 * head_dim + 4 && kv->stride[3] == 1;
+}
+/* The rotated int4 / int6 caches (abi/rad_kv_i4r.h, `bits` 4 or 6), as libref reads and writes
+ * them: rad_kvr_row_bytes a token and head, K and V rotated and quantised. An attention over one
+ * rotates each query once, reads keys and values as their levels in the rotated basis and
+ * un-rotates each output row. */
+static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim, int bits) {
+    return kv->rank == 4 && kv->shape[3] == rad_kvr_row_bytes(head_dim, bits) &&
+           kv->stride[3] == 1 && rad_kv_i4r_hd_ok(head_dim);
 }
 
 static inline void axpy(float* acc, const float* v, float w, int64_t n) {
@@ -337,10 +346,14 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     const int64_t q_len = cus ? 0 : rows / n_seq;
     if (numel(o) < rows * q_heads * head_dim) return RAD_E_SHAPE;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
-    if (kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
+    const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
+    const bool i4r = rbits != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
+    if (!i4r && kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
     /* The int8 cache: dense rows of 2 * head_dim + 4 bytes, each key's scales in its own row. */
     const bool i8 = kv->dtype == RAD_I8;
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
+    const uint8_t* const kvb = (const uint8_t*)kv->data;
 
     const int64_t max_blocks = bt->rank >= 2 ? bt->shape[bt->rank - 1] : numel(bt) / n_seq;
     const int64_t bt_rs = bt->rank >= 2 ? bt->stride[bt->rank - 2] : max_blocks;
@@ -358,7 +371,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     /* Uniform long queries take the panel form; ragged (cus) inputs stay here. */
-    if (!cus && q_len >= 32 && !tpar && !shared_anchor_window)
+    if (!cus && q_len >= 32 && !tpar && !shared_anchor_window && !i4r)
         return attn_paged_prefill(a, stream, sinks, oi);
     /* Work units are (token, kv-head) groups: the gqa query rows of a group share every key and
      * value row, so each is widened once for gqa dots/axpys. Per-row arithmetic is unchanged. */
@@ -421,6 +434,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             float* qd = qpan + g * head_dim;
             const float* qr = head_f32(q, tok * q_rs + h * q_hs, q_ds, head_dim, 1.0f, qd);
             if (qr != qd) std::memcpy(qd, qr, (size_t)head_dim * sizeof(float));
+            if (i4r && (rad_kv_i4r_rot_mask() & RAD_KV_I4R_ROT_K)) rad_kv_i4r_fwd(qd, (int)head_dim);
             float* ac = accs + g * head_dim;
             for (int64_t d = 0; d < head_dim; ++d) ac[d] = 0.0f;
             mm[g] = -INFINITY;
@@ -464,9 +478,13 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             }
             for (int t = 0; t < ntile; ++t) {
                 /* One widening per key, then gqa axpys. */
-                const float vm = i8 ? kv_i8_scale(kv->data, kbase[t], head_dim, 1) : vds;
-                const float* vv = head_f32(kv, kbase[t] + head_dim * kvv.sd, kvv.sd, head_dim,
-                                           vm, vrow);
+                const float* vv = vrow;
+                if (i4r) {
+                    rad_kvr_get_rot(kvb + kbase[t], (int)head_dim, rbits, 1, vrow);
+                } else {
+                    const float vm = i8 ? kv_i8_scale(kv->data, kbase[t], head_dim, 1) : vds;
+                    vv = head_f32(kv, kbase[t] + head_dim * kvv.sd, kvv.sd, head_dim, vm, vrow);
+                }
                 for (int64_t g = 0; g < gqa; ++g) {
                     const float w = sbufs[g * AVX_KV_TILE + t];
                     ll[g] += w;
@@ -490,8 +508,13 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             if (blk < 0) continue;
             const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
             /* One widening per key, then gqa dots. */
-            const float km = i8 ? kv_i8_scale(kv->data, kb, head_dim, 0) : kds;
-            const float* kvrow = head_f32(kv, kb, kvv.sd, head_dim, km, krow);
+            const float* kvrow = krow;
+            if (i4r) {
+                rad_kvr_get_rot(kvb + kb, (int)head_dim, rbits, 0, krow);
+            } else {
+                const float km = i8 ? kv_i8_scale(kv->data, kb, head_dim, 0) : kds;
+                kvrow = head_f32(kv, kb, kvv.sd, head_dim, km, krow);
+            }
             for (int64_t g = 0; g < gqa; ++g)
                 sbufs[g * AVX_KV_TILE + ntile] =
                     dotf(qpan + g * head_dim, kvrow, head_dim) * scale;
@@ -510,7 +533,12 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
                 continue;
             }
             const float inv = ll[g] > 0.0f ? 1.0f / ll[g] : 0.0f;
-            if (o_ds == 1) {
+            if (i4r) {
+                /* The rotated basis's row, normalised as libref normalises it, then un-rotated. */
+                for (int64_t d = 0; d < head_dim; ++d) ac[d] = ac[d] * inv;
+                if (rad_kv_i4r_rot_mask() & RAD_KV_I4R_ROT_V) rad_kv_i4r_inv(ac, (int)head_dim);
+                for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, ac[d]);
+            } else if (o_ds == 1) {
                 const vf vi = vf_set1(inv);
                 int64_t d = 0;
                 for (; d + VF_N <= head_dim; d += VF_N)
@@ -737,7 +765,8 @@ AVX_BF16_TARGET static inline void qk_rows(const uint16_t* const* qr, const uint
     #pragma GCC unroll 8
     for (int i = 0; i < MB_; ++i)
         #pragma GCC unroll 4
-        for (int v = 0; v < 4; ++v) _mm512_storeu_ps(S + i * ldS + 16 * v, _mm512_mul_ps(acc[i][v], vs));
+        for (int v = 0; v < 4; ++v)
+            _mm512_storeu_ps(S + i * ldS + 16 * v, _mm512_mul_ps(acc[i][v], vs));
 }
 
 /* acc[r][c0 .. c0+63] += P[r] . V for MB_ rows, in bf16 pairs: pp[r * 32 + k2] holds row r's
@@ -891,7 +920,8 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
                 float* sr = S + r * KT;
                 const float tmax = _mm512_reduce_max_ps(
                     _mm512_max_ps(_mm512_max_ps(_mm512_loadu_ps(sr), _mm512_loadu_ps(sr + 16)),
-                                  _mm512_max_ps(_mm512_loadu_ps(sr + 32), _mm512_loadu_ps(sr + 48))));
+                                  _mm512_max_ps(_mm512_loadu_ps(sr + 32),
+                                                _mm512_loadu_ps(sr + 48))));
                 if (tmax == -INFINITY) {
                     for (int64_t j = 0; j < KT; ++j) sr[j] = 0.0f;
                     continue;
@@ -924,8 +954,8 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
                 /* Interleave two key rows, 32 columns per step: the first output holds
                  * (k0[d], k1[d]) for d = 0..15, the second for d = 16..31. */
                 const __m512i ilo = _mm512_set_epi16(47, 15, 46, 14, 45, 13, 44, 12, 43, 11, 42, 10,
-                                                     41, 9, 40, 8, 39, 7, 38, 6, 37, 5, 36, 4, 35, 3,
-                                                     34, 2, 33, 1, 32, 0);
+                                                     41, 9, 40, 8, 39, 7, 38, 6, 37, 5, 36, 4,
+                                                     35, 3, 34, 2, 33, 1, 32, 0);
                 const __m512i ihi = _mm512_set_epi16(63, 31, 62, 30, 61, 29, 60, 28, 59, 27, 58, 26,
                                                      57, 25, 56, 24, 55, 23, 54, 22, 53, 21, 52, 20,
                                                      51, 19, 50, 18, 49, 17, 48, 16);
@@ -937,7 +967,8 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
                         const __m512i a = _mm512_loadu_si512((const void*)(v0 + d));
                         const __m512i bb = two ? _mm512_loadu_si512((const void*)(v0 + v_rs + d))
                                                : _mm512_setzero_si512();
-                        _mm512_storeu_si512((void*)(dst + d), _mm512_permutex2var_epi16(a, ilo, bb));
+                        _mm512_storeu_si512((void*)(dst + d),
+                                            _mm512_permutex2var_epi16(a, ilo, bb));
                         _mm512_storeu_si512((void*)(dst + d + 16),
                                             _mm512_permutex2var_epi16(a, ihi, bb));
                     }
@@ -947,7 +978,8 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
             for (int64_t r = 0; r < R; ++r) p_to_bf16_pairs(S + r * KT, ppack + r * 32);
             for (int64_t c0 = 0; c0 < D; c0 += 64) {
                 int64_t r = 0;
-                for (; r + 6 <= R; r += 6) pv_rows<6>(acc + r * D, D, ppack + r * 32, vpack, K2, c0);
+                for (; r + 6 <= R; r += 6)
+                    pv_rows<6>(acc + r * D, D, ppack + r * 32, vpack, K2, c0);
                 for (; r < R; ++r) pv_rows<1>(acc + r * D, D, ppack + r * 32, vpack, K2, c0);
             }
         }
@@ -990,8 +1022,8 @@ AVX_KERNEL(attn_paged_tree) {
  *
  * Same online softmax as the paged form; K and V rows are consecutive in memory, so the prefetcher
  * sees one stream. */
-AVX_KERNEL(attn_dense) {
-    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+static int attn_dense_body(const RadArgs* a, bool reference) {
+    if (!rad_args_have(a, reference ? 7 : 5)) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *cu = &a->t[3], *o = &a->t[4];
 
     const int64_t head_dim = p_int(a, "head_dim", q->rank >= 3 ? q->shape[q->rank - 1] : 0);
@@ -1023,6 +1055,29 @@ AVX_KERNEL(attn_dense) {
     if (numel(k) < total_q * kv_heads * head_dim) return RAD_E_SHAPE;
     if (numel(v) < total_q * kv_heads * head_dim) return RAD_E_SHAPE;
 
+    /* attn_dense_ref, libref's checks: `mode_cu` [3 S + 1] i32 holds each sequence's text,
+     * reference and target starts and the last sequence's end; `ref_log_bias` [S] f32 is added to
+     * a target query's score against that sequence's reference keys, finite in [-16, 16], or
+     * negative infinity, which instead keeps the reference rows to their own keys. */
+    const RadTensor* modes = reference ? &a->t[5] : nullptr;
+    const RadTensor* biases = reference ? &a->t[6] : nullptr;
+    if (reference) {
+        if (modes->dtype != RAD_I32 || modes->rank != 1 || numel(modes) != 3 * n_seq + 1 ||
+            !biases->data || biases->dtype != RAD_F32 || biases->rank != 1 ||
+            numel(biases) != n_seq || causal || cdiv != 1)
+            return RAD_E_SHAPE;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t begin = ldi(cu, offlin(cu, s)), end = ldi(cu, offlin(cu, s + 1));
+            const int64_t first = ldi(modes, offlin(modes, 3 * s + 1));
+            const int64_t last = ldi(modes, offlin(modes, 3 * s + 2));
+            const float bias = ldt(biases, s * biases->stride[0]);
+            if (begin < 0 || begin >= end || end > total_q || first < begin || first > last ||
+                last > end || (bias != -INFINITY &&
+                               (!std::isfinite(bias) || std::fabs(bias) > 16.0f)))
+                return RAD_E_SHAPE;
+        }
+    }
+
     /* All four read as libref does at any rank; a rank-2 operand is a column slice with its own
      * row stride (avx_common.h: row_stride). */
     const int64_t q_ds = q->rank >= 2 ? q->stride[q->rank - 1] : 1;
@@ -1040,7 +1095,9 @@ AVX_KERNEL(attn_dense) {
 
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
 #if AVX_LEVEL == 3
-    if (attn_dense_bf16(q, k, v, cu, o, head_dim, gqa, kv_heads, causal, window, wright, block,
+    /* The bf16 tile path has no score bias; the reference form takes the portable loop below. */
+    if (!reference &&
+        attn_dense_bf16(q, k, v, cu, o, head_dim, gqa, kv_heads, causal, window, wright, block,
                         cdiv, scale, q_rs,
                         q_hs, q_ds, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, o_rs, o_hs, o_ds))
         return RAD_OK;
@@ -1059,6 +1116,11 @@ AVX_KERNEL(attn_dense) {
         float* sbuf = frame + 4 * head_dim;
         int64_t vbase[AVX_KV_TILE];
 
+        const float bias = reference ? ldt(biases, s * biases->stride[0]) : 0.0f;
+        const bool isolate = bias == -INFINITY;
+        const int64_t ref_begin = reference ? ldi(modes, offlin(modes, 3 * s + 1)) : b1;
+        const int64_t ref_end = reference ? ldi(modes, offlin(modes, 3 * s + 2)) : b1;
+
         for (int64_t i = b0; i < b1; ++i) {
             const int64_t qb = i * q_rs + h * q_hs, ob = i * o_rs + h * o_hs;
             int64_t jbeg = b0, jend = causal ? (i + 1) : b1;
@@ -1071,6 +1133,13 @@ AVX_KERNEL(attn_dense) {
                 jbeg = std::max<int64_t>(jbeg, blk);
                 jend = std::min<int64_t>(jend, blk + block);
             }
+            /* A reference row under isolation sees only its own sequence's reference keys; a
+             * target row (at or after ref_end) adds the bias to its scores against them. */
+            if (isolate && i >= ref_begin && i < ref_end) {
+                jbeg = ref_begin;
+                jend = ref_end;
+            }
+            const bool biased = !isolate && bias != 0.0f && i >= ref_end;
             const float* qv = head_f32(q, qb, q_ds, head_dim, 1.0f, qbuf);
             for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
             float m = -INFINITY, l = 0.0f;
@@ -1110,7 +1179,8 @@ AVX_KERNEL(attn_dense) {
 
             for (int64_t j = jbeg; j < jend; ++j) {
                 const float* kvr = head_f32(k, j * k_rs + kh * k_hs, k_ds, head_dim, 1.0f, kbuf);
-                sbuf[ntile] = dotf(qv, kvr, head_dim) * scale;
+                sbuf[ntile] = dotf(qv, kvr, head_dim) * scale +
+                              (biased && j >= ref_begin && j < ref_end ? bias : 0.0f);
                 vbase[ntile] = j * v_rs + kh * v_hs;
                 if (++ntile == AVX_KV_TILE) flush();
             }
@@ -1135,6 +1205,12 @@ AVX_KERNEL(attn_dense) {
     }
     return RAD_OK;
 }
+
+AVX_KERNEL(attn_dense) { return attn_dense_body(a, false); }
+
+/* attn_dense with a logit bias from a sequence's target queries to its reference keys (Krea 2's
+ * edits), libref's attn_dense_ref: non-causal, cu_div 1. */
+AVX_KERNEL(attn_dense_ref) { return attn_dense_body(a, true); }
 
 /* ------------------------------------------------------------------ attn_local_rel */
 /* libref's local attention with a relative-position term (Gemma 4's audio). A query sees at most
@@ -1231,7 +1307,8 @@ AVX_KERNEL(attn_local_rel) {
  * A negative slot is skipped; that is how a padded batch row says it has no cache slot. libr4d
  * treats slot <= 0 as null because vLLM reserves block 0, but slot 0 is valid in general, so only
  * negative slots are skipped (libref's rule). */
-/* The scatter: token t's k and v rows into its slot of every KV head. MODE 2 writes the int8
+/* The scatter: token t's k and v rows into its slot of every KV head. MODE 3 rotates and quantises
+ * them into the rotated int4 / int6 caches (`bits`, abi/rad_kv_i4r.h); MODE 2 writes the int8
  * cache's codes and scales (kv_i8_put); MODE 1 multiplies the rows by the fp8 cache's inverse
  * descales `ks` and `vs`; MODE 0 stores the values themselves, a separate instantiation so the
  * common path carries no scale. */
@@ -1240,8 +1317,8 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
                        const RadTensor* kv, const KVView& kvv, int64_t M, int64_t kv_heads,
                        int64_t head_dim, int64_t block_size, int64_t k_rs, int64_t k_hs,
                        int64_t k_ds, int64_t v_rs, int64_t v_hs, int64_t v_ds, float ks,
-                       float vs) {
-    constexpr bool I8 = MODE == 2, SCALED = MODE == 1;
+                       float vs, int bits = 0) {
+    constexpr bool I8 = MODE == 2, SCALED = MODE == 1, I4R = MODE == 3;
     AVX_PARALLEL_FOR_IF(M * kv_heads * head_dim >= AVX_PAR_MIN)
     for (int64_t t = 0; t < M; ++t) {
         const int64_t slot = ldi(sm, offlin(sm, t));
@@ -1250,17 +1327,27 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
         float* buf = scratch_f32((size_t)head_dim);
         for (int64_t h = 0; h < kv_heads; ++h) {
             const int64_t cb = blk * kvv.sb + h * kvv.sh + off * kvv.so;
-            if constexpr (I8) {
+            if constexpr (I4R) {
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, t * k_rs + h * k_hs + d * k_ds);
-                kv_i8_put(kv->data, cb, head_dim, 0, buf);
+                rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, bits, 0, buf);
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, t * v_rs + h * v_hs + d * v_ds);
+                rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, bits, 1, buf);
+                continue;
+            }
+            if constexpr (I8) {
+                for (int64_t d = 0; d < head_dim; ++d)
+                    buf[d] = ldt(k, t * k_rs + h * k_hs + d * k_ds);
+                kv_i8_put(kv->data, cb, head_dim, 0, buf);
+                for (int64_t d = 0; d < head_dim; ++d)
+                    buf[d] = ldt(v, t * v_rs + h * v_hs + d * v_ds);
                 kv_i8_put(kv->data, cb, head_dim, 1, buf);
                 continue;
             }
             /* A whole head at a time through the row converter; strided operands go per
              * element. */
             if (k_ds == 1 && kvv.sd == 1) {
-                row_to_f32(k->dtype, byte_at(k->data, k->dtype, t * k_rs + h * k_hs), buf, head_dim);
+                row_to_f32(k->dtype, byte_at(k->data, k->dtype, t * k_rs + h * k_hs), buf,
+                           head_dim);
                 if constexpr (SCALED)
                     for (int64_t d = 0; d < head_dim; ++d) buf[d] *= ks;
                 out_row(kv, cb, head_dim, buf);
@@ -1271,7 +1358,8 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
                 }
             }
             if (v_ds == 1 && kvv.sd == 1) {
-                row_to_f32(v->dtype, byte_at(v->data, v->dtype, t * v_rs + h * v_hs), buf, head_dim);
+                row_to_f32(v->dtype, byte_at(v->data, v->dtype, t * v_rs + h * v_hs), buf,
+                           head_dim);
                 if constexpr (SCALED)
                     for (int64_t d = 0; d < head_dim; ++d) buf[d] *= vs;
                 out_row(kv, cb + head_dim, head_dim, buf);
@@ -1294,11 +1382,15 @@ AVX_KERNEL(kv_store) {
     const int64_t kv_heads = p_int(a, "n_head_kv", kv->rank == 4 ? kv->shape[1] : 0);
     if (head_dim <= 0 || block_size <= 0 || kv_heads <= 0) return RAD_E_SHAPE;
     if (kv->rank == 4 && (kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
-                          kv->shape[3] < 2 * head_dim)) return RAD_E_SHAPE;
+                          (!rad_kvr_bits(kv->dtype) && kv->shape[3] < 2 * head_dim)))
+        return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
     if (M <= 0 || numel(k) < M * kv_heads * head_dim) return RAD_E_SHAPE;
     const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
+    const int rbits = rad_kvr_bits(kv->dtype);
+    const bool i4r = rbits != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
 
     /* `k` and `v` may arrive rank 2 as column slices of the fused QKV plane, whose row stride is
      * the whole projection's width, so the stride comes from row_stride, not the shape (as in
@@ -1324,7 +1416,10 @@ AVX_KERNEL(kv_store) {
         if (slot >= 0 && n_blocks > 0 && slot / block_size >= n_blocks) return RAD_E_SHAPE;
     }
 
-    if (i8)
+    if (i4r)
+        kv_scatter<3>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
+                      v_rs, v_hs, v_ds, ks, vs, rbits);
+    else if (i8)
         kv_scatter<2>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, k_rs, k_hs, k_ds,
                       v_rs, v_hs, v_ds, ks, vs);
     else if (ks != 1.0f || vs != 1.0f)
@@ -1354,10 +1449,14 @@ AVX_KERNEL(kv_store_streamed) {
     if (sm->dtype != RAD_I32 || res->dtype != RAD_I32) return RAD_E_DTYPE;
     if (host->dtype != RAD_U8) return RAD_E_DTYPE;
     const bool i8 = kv->dtype == RAD_I8, fp8 = kv->dtype == RAD_F8E4M3;
-    if (!i8 && !fp8 && kv->dtype != RAD_BF16) return RAD_E_UNSUPPORTED;
+    const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
+    const bool i4r = rbits != 0;
+    if (!i8 && !i4r && !fp8 && kv->dtype != RAD_BF16) return RAD_E_UNSUPPORTED;
+    if (i4r && !rad_kv_i4r_hd_ok(head_dim)) return RAD_E_SHAPE;
     const float ks = fp8 ? 1.0f / p_f32(a, "k_scale", 1.0f) : 1.0f;
     const float vs = fp8 ? 1.0f / p_f32(a, "v_scale", 1.0f) : 1.0f;
-    const int64_t rowe = i8 ? 2 * head_dim + 4 : 2 * head_dim;   /* a token's row in a head */
+    const int64_t rowe = i8 ? 2 * head_dim + 4 : i4r ? rad_kvr_row_bytes(head_dim, rbits)
+                                                    : 2 * head_dim;   /* a token's row in a head */
     if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
         kv->shape[3] != rowe || kv->stride[3] != 1) return RAD_E_SHAPE;
     if (host->rank != 2) return RAD_E_SHAPE;
@@ -1406,9 +1505,20 @@ AVX_KERNEL(kv_store_streamed) {
         const int64_t blk = slot / block_size, off = slot % block_size;
         const int64_t hb = blk * hv.sb + off * hv.so;
         const int64_t cb = R[blk] >= 0 ? R[blk] * kvv.sb + off * kvv.so : -1;
-        float* buf = i8 ? scratch_f32((size_t)head_dim) : nullptr;
+        float* buf = (i8 || i4r) ? scratch_f32((size_t)head_dim) : nullptr;
         for (int64_t h = 0; h < kv_heads; ++h) {
             const int64_t kx = t * k_rs + h * k_hs, vx = t * v_rs + h * v_hs;
+            if (i4r) {
+                uint8_t* const hp = (uint8_t*)hkv.data + hb + h * hv.sh;
+                uint8_t* const cp = cb >= 0 ? (uint8_t*)kv->data + cb + h * kvv.sh : nullptr;
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * k_ds);
+                rad_kvr_put(hp, (int)head_dim, rbits, 0, buf);
+                for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * v_ds);
+                rad_kvr_put(hp, (int)head_dim, rbits, 1, buf);
+                /* The token's whole row, both halves and both scales: the same bytes in the ring. */
+                if (cp) std::memcpy(cp, hp, (size_t)rowe);
+                continue;
+            }
             if (i8) {
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * k_ds);
                 kv_i8_put(hkv.data, hb + h * hv.sh, head_dim, 0, buf);
@@ -1579,6 +1689,14 @@ AVX_KERNEL(rope) {
     /* The proportional ladder (`head`) is HF's: the rotation spans the whole head (pair i is
      * (i, i + head_dim/2)) and every frequency past rotary_dim/2 is zero (libref: ref_rope). */
     const int64_t nfreq = rot / 2;
+    /* `rotary_offset`: the rotated span starts this many channels into each head; `inverse` 1
+     * rotates by -angle (libref: ref_rope). An offset beside the proportional ladder's whole-head
+     * span is refused, as there. */
+    const int64_t rot_off = p_int(a, "rotary_offset", 0);
+    const int64_t inverse = p_int(a, "inverse", 0);
+    if (inverse != 0 && inverse != 1) return RAD_E_INVAL;
+    if (rot_off < 0 || rot_off + rot > head_dim) return RAD_E_SHAPE;
+    if (den == head_dim && rot < head_dim && rot_off != 0) return RAD_E_SHAPE;
     if (den == head_dim && rot < head_dim && !multi && mode == ROPE_NEOX) rot = head_dim;
     const int64_t half = rot / 2;
     if (half > AVX_HD_MAX / 2) return RAD_E_UNSUPPORTED;
@@ -1635,9 +1753,11 @@ AVX_KERNEL(rope) {
         }
         if (yarn.factor != 0.0f)
             for (int64_t i = 0; i < rot; ++i) cs[i] *= yarn.magnitude;
+        if (inverse)
+            for (int64_t i = half; i < rot; ++i) cs[i] = -cs[i];
         /* Q heads, then K heads; the V heads that follow in the fused qkv are left alone. */
         for (int64_t h = 0; h < n_head + n_head_kv; ++h)
-            rope_head(qkv, row + h * head_dim * ds, ds, rot, pair_mode, cs, half, buf);
+            rope_head(qkv, row + (h * head_dim + rot_off) * ds, ds, rot, pair_mode, cs, half, buf);
     }
     return RAD_OK;
 }
@@ -1922,6 +2042,54 @@ AVX_KERNEL(rope_table) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ rope_rows */
+/* rope from a rope_table plane over columns [off, off + rot) of each head_dim-wide head of x, in
+ * place (libref's rope_rows): gptj pairs adjacent columns, neox i with i + rot/2; (a, b)(c + is)
+ * in f32, rounded once; `inverse` conjugates. A negative or out-of-table position leaves its row.
+ * The row is widened once, every head rotated, then narrowed back. */
+AVX_KERNEL(rope_rows) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor &x = a->t[0], &cs = a->t[1], &pos = a->t[2];
+    const int64_t nh = p_int(a, "n_head", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t rot = p_int(a, "rot", 0), off = p_int(a, "off", -1);
+    const int64_t inv = p_int(a, "inverse", -1);
+    const char* mode = p_str(a, "mode", "");
+    const bool gptj = !std::strcmp(mode, "gptj");
+    if (!gptj && std::strcmp(mode, "neox")) return RAD_E_UNSUPPORTED;
+    if (nh < 1 || hd < 2 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd ||
+        (inv != 0 && inv != 1))
+        return RAD_E_SHAPE;
+    if (!x.data || !cs.data || !pos.data || x.rank != 2 || x.shape[0] < 1 ||
+        x.shape[1] != nh * hd || cs.rank != 2 || cs.shape[1] != rot || numel(&pos) != x.shape[0])
+        return RAD_E_SHAPE;
+    const int64_t M = x.shape[0], rows = cs.shape[0], half = rot / 2, n = nh * hd;
+    const float sign = inv ? -1.0f : 1.0f;
+    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t p = ldi(&pos, offlin(&pos, m));
+        if (p < 0 || p >= rows) continue;
+        float* buf = scratch_f32((size_t)(n + rot));
+        float* xv = buf;
+        float* cv = buf + n;
+        const int64_t xb = rowoff(&x, m, n);
+        const float* in = in_row(&x, xb, n, xv);
+        if (in != xv) std::memcpy(xv, in, (size_t)n * sizeof(float));
+        const float* c = in_row(&cs, rowoff(&cs, p, rot), rot, cv);
+        for (int64_t h = 0; h < nh; ++h) {
+            float* hx = xv + h * hd + off;
+            for (int64_t i = 0; i < half; ++i) {
+                const int64_t ia = gptj ? 2 * i : i, ib = gptj ? ia + 1 : ia + half;
+                const float co = c[i], si = sign * c[half + i];
+                const float va = hx[ia], vb = hx[ib];
+                hx[ia] = va * co - vb * si;
+                hx[ib] = va * si + vb * co;
+            }
+        }
+        out_row(&x, xb, n, xv);
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ qsa_block_key */
 /* QSA's compressed key (docs/OPS.md): a block's `ratio` rows of k averaged in f32 and rounded to
  * k's dtype, RMS-normed with gain (wadd + w), then NeoX-rotated over `rotary_dim` at the block's
@@ -2045,7 +2213,8 @@ AVX_KERNEL(attn_cross) {
     if (n_seq <= 0 || numel(cuk) < n_seq + 1) return RAD_E_SHAPE;
     const int64_t total_q = numel(q) / (q_heads * head_dim);
     const int64_t total_k = numel(k) / (kv_heads * head_dim);
-    if (total_q <= 0 || ldi(cu, offlin(cu, n_seq)) <= ldi(cu, offlin(cu, 0))) return RAD_E_SHAPE;   /* zero rows */
+    if (total_q <= 0 || ldi(cu, offlin(cu, n_seq)) <= ldi(cu, offlin(cu, 0)))
+        return RAD_E_SHAPE;   /* zero rows */
     if (numel(o) < total_q * q_heads * head_dim) return RAD_E_SHAPE;
     for (int64_t s = 0; s < n_seq; ++s)
         if (ldi(cu, offlin(cu, s + 1)) < ldi(cu, offlin(cu, s)) ||
@@ -2143,9 +2312,12 @@ AVX_KERNEL(attn_na3d) {
         return RAD_E_SHAPE;
     const int64_t nt = std::min(kt, T), nh = std::min(kh, H), nw = std::min(kw, W);
     const int64_t q_ds = q->stride[1], q_rs = row_stride(q, heads * head_dim);
-    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1, k_rs = row_stride(k, heads * head_dim);
-    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1, v_rs = row_stride(v, heads * head_dim);
-    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1, o_rs = row_stride(o, heads * head_dim);
+    const int64_t k_ds = k->rank >= 2 ? k->stride[k->rank - 1] : 1,
+        k_rs = row_stride(k, heads * head_dim);
+    const int64_t v_ds = v->rank >= 2 ? v->stride[v->rank - 1] : 1,
+        v_rs = row_stride(v, heads * head_dim);
+    const int64_t o_ds = o->rank >= 2 ? o->stride[o->rank - 1] : 1,
+        o_rs = row_stride(o, heads * head_dim);
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)head_dim));
     auto start = [](int64_t c, int64_t n, int64_t L) {
         return std::min(std::max<int64_t>(c - n / 2, 0), L - n);
@@ -2190,7 +2362,8 @@ AVX_KERNEL(attn_na3d) {
             for (int64_t b1 = i0; b1 < i0 + nh; ++b1)
                 for (int64_t c1 = j0; c1 < j0 + nw; ++c1) {
                     const int64_t key = (a1 * H + b1) * W + c1;
-                    const float* kr = head_f32(k, key * k_rs + h * head_dim * k_ds, k_ds, head_dim, 1.0f, kbuf);
+                    const float* kr = head_f32(k, key * k_rs + h * head_dim * k_ds, k_ds, head_dim,
+                                               1.0f, kbuf);
                     sbuf[ntile] = dotf(qv, kr, head_dim) * scale;
                     vbase[ntile] = key * v_rs + h * head_dim * v_ds;
                     if (++ntile == AVX_KV_TILE) flush();

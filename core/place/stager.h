@@ -128,9 +128,6 @@ public:
      * (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
     size_t  n_layers() const { return layers_.size(); }
-    /* Whether the last trunk pass armed (copied its pooled experts through the ring). A draft
-     * pass leaves it unchanged. */
-    bool    staged() const { return staged_; }
     static constexpr int32_t lead() { return kLead; }
 
     bool begin_pass(const RadBatch* b) override;
@@ -189,9 +186,6 @@ private:
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
 
     bool     armed_ = false;
-    /* armed_ as the last trunk pass's begin_pass set it; end_pass leaves it, since the engine
-     * asks after the pass has ended. */
-    bool     staged_ = false;
     bool     next_prefill_ = false;
     bool     first_op_ = false;        /* the pass has issued nothing yet */
     int32_t  next_ = 0;                /* the next layer to stage this pass */
@@ -227,9 +221,9 @@ private:
  * same drain did.
  *
  * A layer the count source cannot give counts for (the first pass, before any report) is read
- * whole, and since that read needs no counts it goes ahead of time as before: at the pass's
- * first op for the first routed layer, at a layer's trigger for the next one, into the buffer
- * just released.
+ * whole, and since that read needs no counts it goes ahead of time: at the pass's first op for
+ * the first routed layer, at a layer's trigger for the next one, into the buffer just
+ * released.
  *
  * So is every layer of a pass large enough that its rows route nearly every expert, kWholeRows
  * rows an expert on average by the model's expert count and top-k (whole_rows()). An exact read

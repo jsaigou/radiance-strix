@@ -74,7 +74,14 @@ using std::max;
 #endif
 #define GQ_JOIN_(a, b, c) a##b##c
 #define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
+/* Overridable: a unit that instantiates the same ratio at another page size would otherwise
+ * define the first unit's entry points again and fail to link (the ratio is the only thing in the
+ * name). halo_attn_paged_h256_gqa8_bs4.hip and halo_attn_paged_h256_gqa4_bs4.hip define it to put
+ * the page in the name; halo_attn_paged_gqa8.hip and halo_attn_paged_h256_gqa4.hip keep these
+ * names, byte for byte, by not defining it. */
+#ifndef GQ_SYM
 #define GQ_SYM(pre, suf)  GQ_JOIN(pre, HALO_ATTN_GQA, suf)
+#endif
 
 #define G8_GQA         HALO_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.

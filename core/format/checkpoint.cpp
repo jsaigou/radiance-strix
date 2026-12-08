@@ -1410,7 +1410,13 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
-    if (qm == "auto-round") {
+    if (qm == "fp8") {
+        /* A block-FP8 checkpoint (the DeepSeek-V4 release form, or ERNIE-5.5 mixed precision)
+         * needs the Fp8Mx / ErnieMx readers, which this tree does not carry. Refuse by name
+         * rather than fall through to the per-tensor read, which would misparse every weight. */
+        import_why_ = "an fp8 checkpoint needs the Fp8Mx / ErnieMx import readers, which this "
+                      "tree does not carry";
+    } else if (qm == "auto-round") {
         /* AutoRound's GPTQ-compatible export; its own `auto_round` packing is not read. */
         const std::string pf = qc("packing_format");
         if (pf == "auto_round:auto_gptq") import_ = Import::Gptq;
@@ -2296,6 +2302,17 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         if (st.open(f) != RAD_OK) return RAD_E_FORMAT;
         std::vector<Pair> pairs;
         std::map<std::string, size_t> by_module;
+        /* A shard lists B or alpha before A; a slot is created on first sight so neither order
+         * loses the pair. */
+        auto slot = [&](const std::string& mod) -> Pair& {
+            auto it = by_module.find(mod);
+            if (it != by_module.end()) return pairs[it->second];
+            Pair p;
+            p.module = mod;
+            by_module[mod] = pairs.size();
+            pairs.push_back(std::move(p));
+            return pairs.back();
+        };
         for (const StTensor& t : st.tensors()) {
             if (t.name.size() > 12 && t.name.compare(t.name.size() - 12, 12, ".dora.scalar") == 0) {
                 RAD_ERR("lora: '%s' is a DoRA adapter; only plain LoRA merges (a magnitude vector "
@@ -2305,8 +2322,8 @@ int Checkpoint::add_lora(const std::string& path, double strength,
             const char* suf = nullptr;
             if (t.name.size() > 14 && t.name.compare(t.name.size() - 14, 14, ".lora_A.weight") == 0)
                 suf = ".lora_A.weight";
-            else if (t.name.size() > 18 &&
-                     t.name.compare(t.name.size() - 18, 18, ".lora_down.weight") == 0)
+            else if (t.name.size() > 17 &&
+                     t.name.compare(t.name.size() - 17, 17, ".lora_down.weight") == 0)
                 suf = ".lora_down.weight";
             if (suf) {
                 Pair p;
@@ -2316,12 +2333,10 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 pairs.push_back(std::move(p));
             } else if (t.name.size() > 14 &&
                        t.name.compare(t.name.size() - 14, 14, ".lora_B.weight") == 0) {
-                auto it = by_module.find(t.name.substr(0, t.name.size() - 14));
-                if (it != by_module.end()) pairs[it->second].b = &t;
+                slot(t.name.substr(0, t.name.size() - 14)).b = &t;
             } else if (t.name.size() > 6 &&
                        t.name.compare(t.name.size() - 6, 6, ".alpha") == 0) {
-                auto it = by_module.find(t.name.substr(0, t.name.size() - 6));
-                if (it != by_module.end()) pairs[it->second].al = &t;
+                slot(t.name.substr(0, t.name.size() - 6)).al = &t;
             }
         }
         if (pairs.empty()) {
@@ -2329,6 +2344,10 @@ int Checkpoint::add_lora(const std::string& path, double strength,
             return RAD_E_NOTFOUND;
         }
         for (Pair& p : pairs) {
+            if (!p.a) {
+                RAD_ERR("lora: '%s' ships its B or alpha but no A", p.module.c_str());
+                return RAD_E_FORMAT;
+            }
             if (!p.b) {
                 RAD_ERR("lora: '%s' ships its A but no B", p.module.c_str());
                 return RAD_E_FORMAT;
@@ -2780,6 +2799,9 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         return RAD_OK;
     }
     const RadNameMap& m = *maps.front();
+    if (m.mode == RAD_MAP_MUL)
+        return refuse(RAD_E_UNSUPPORTED, "a product name map (RAD_MAP_MUL) is not read by this "
+                                         "converter; it reads per-tensor maps only");
     const bool ema = m.mode == RAD_MAP_EMA;
     const SrcTensor* a = ck.find(m.src[0]);
     const SrcTensor* u = ema ? ck.find(m.src[1]) : nullptr;
@@ -4049,20 +4071,28 @@ int Checkpoint::bailingmoe3_layouts() {
      * orientation (the shared expert, the KDA and the norms) needs only a name, which the
      * plugin takes from the gguf_source meta. */
     const int64_t n_layer = meta_.m.n_layers;
-    const char* grp_s = meta_.get("layer_group_size");
-    const int64_t group = grp_s ? std::stoll(grp_s) : 4;
-    const char* dense_s = meta_.get("first_k_dense_replace");
-    const int64_t dense = dense_s ? std::stoll(dense_s) : 1;
-    const char* heads_s = meta_.get("num_attention_heads");
-    const int64_t heads = heads_s ? std::stoll(heads_s) : 16;
-    const char* latent_s = meta_.get("kv_lora_rank");
-    const int64_t latent = latent_s ? std::stoll(latent_s) : 512;
-    const char* ff_s = meta_.get("moe_intermediate_size");
-    const int64_t ff = ff_s ? std::stoll(ff_s) : 512;
+    /* A metadata value that is not a whole number refuses the container, like an out-of-range
+     * one below (std::stoll would throw out of the open). */
+    int64_t group = 0, dense = 0, heads = 0, latent = 0, ff = 0, n_expert = 0;
+    auto number = [&](const char* key, int64_t fallback, int64_t* out) {
+        const char* v = meta_.get(key);
+        if (!v) { *out = fallback; return true; }
+        char* end = nullptr;
+        errno = 0;
+        const long long x = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || errno != 0) {
+            RAD_ERR("%s: '%s' is not a whole number", key, v);
+            return false;
+        }
+        *out = x;
+        return true;
+    };
+    if (!number("layer_group_size", 4, &group) || !number("first_k_dense_replace", 1, &dense) ||
+        !number("num_attention_heads", 16, &heads) || !number("kv_lora_rank", 512, &latent) ||
+        !number("moe_intermediate_size", 512, &ff) || !number("num_experts", 0, &n_expert))
+        return RAD_E_FORMAT;
     /* The experts' third axis is the embedding width, not the dense feed-forward's. */
     const int64_t emb = meta_.m.n_embd;
-    const char* nexp_s = meta_.get("num_experts");
-    const int64_t n_expert = nexp_s ? std::stoll(nexp_s) : 0;
     /* Every loop below walks to n_layer on the open path, so the counts must be bounded HERE:
      * a GGUF claiming 2^62 layers would spend centuries in name probes, never answering, never
      * refusing -- a hostile container's hang, not a slow load. No real model of this family is
@@ -4406,11 +4436,25 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         for (int i = 0; i < w.enc.n_planes; ++i) {
             int64_t qr = 0, qc = 0;
             rad_enc_plane_dims(&w.enc.plane[i], 1, w.cols, &qr, &qc);
-            at[i + 1] = at[i] + rad_enc_row_bytes(w.enc.plane[i].dtype, qc);
+            int64_t bytes = rad_enc_row_bytes(w.enc.plane[i].dtype, qc);
+            if (w.enc.plane[i].kind == RAD_PLANE_TABLE)
+                bytes = rad_enc_plane_bytes(&w.enc.plane[i], 1, w.cols);
+            at[i + 1] = at[i] + bytes;
         }
         std::vector<uint8_t> split((size_t)at[w.enc.n_planes]);
         uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
         for (int i = 0; i < w.enc.n_planes; ++i) row[i] = split.data() + at[i];
+        const RadEncPlane& pk = w.enc.plane[k];
+        if (pk.kind == RAD_PLANE_TABLE) {
+            /* A table plane holds the whole table in its row buffer: rows come out of it, so a
+             * tensor shorter than the table still yields the table in full. */
+            const SrcTensor& p0 = *w.pieces[0];
+            ggml_plane_row(p0.ggml, (const uint8_t*)p0.data, w.cols, row);
+            const int64_t trow = rad_enc_row_bytes(pk.dtype, pk.extent[1]);
+            for (int64_t r = 0; r < nr; ++r)
+                std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
+            return RAD_OK;
+        }
         if (!w.col_segments.empty()) {
             /* Runs of columns in another order (RAD_MAP_REGROUP): each run is whole blocks, so
              * its planes are a byte-aligned stretch of each plane's row (ckpt_resolve checked the

@@ -215,7 +215,7 @@ int RadFile::validate() {
                 hdr_->version, RAD_FORMAT_VER);
         return RAD_E_FORMAT;
     }
-    if ((int64_t)hdr_->file_bytes > size_) {
+    if (hdr_->file_bytes > (uint64_t)size_) {
         RAD_ERR("%s: header claims %llu bytes, the file is %lld -- truncated",
                 path_.c_str(), (unsigned long long)hdr_->file_bytes, (long long)size_);
         return RAD_E_FORMAT;
@@ -370,13 +370,52 @@ int RadFile::validate() {
             return RAD_E_FORMAT;
         }
         /* Every plane is exactly its encoding's size and inside its entry, so readers slice planes
-         * by arithmetic and the mover treats the entry as one span. */
-        int64_t rows = 0, cols = 0;
-        rad_enc_view(e.rank, e.shape, &rows, &cols);
+         * by arithmetic and the mover treats the entry as one span. Check shape multiplication
+         * for overflow before calling rad_enc_view / rad_enc_plane_bytes. */
+        int64_t rows = 1, cols = e.shape[e.rank - 1];
+        for (uint32_t d = 0; d + 1 < e.rank; ++d) {
+            if (__builtin_mul_overflow(rows, e.shape[d], &rows)) {
+                RAD_ERR("%s: '%s' shape overflows int64", path_.c_str(), str(e.name));
+                return RAD_E_FORMAT;
+            }
+        }
+        if (rows <= 0 || cols <= 0) {
+            RAD_ERR("%s: '%s' has non-positive view [%lld, %lld]", path_.c_str(), str(e.name),
+                    (long long)rows, (long long)cols);
+            return RAD_E_FORMAT;
+        }
         for (uint32_t k = 0; k < e.n_planes; ++k) {
             const RadFilePlane& p = planes_[e.plane_first + k];
-            const int64_t want = rad_enc_plane_bytes(&enc.plane[k], rows, cols);
-            if ((int64_t)p.bytes != want || p.offset % RAD_ALIGN_SUB != 0 || p.offset < e.offset ||
+            const RadEncPlane& ep = enc.plane[k];
+            int64_t pr = 0, pc = 0;
+            if (ep.kind == RAD_PLANE_TABLE) {
+                pr = ep.extent[0];
+                pc = ep.extent[1];
+            } else {
+                const int64_t b0 = ep.block[0], b1 = ep.block[1];
+                if (b0 < 0 || b1 < 0) {
+                    RAD_ERR("%s: '%s' plane %u has negative block size", path_.c_str(), str(e.name), k);
+                    return RAD_E_FORMAT;
+                }
+                int64_t n0 = 0, n1 = 0;
+                if (b0 == 0) pr = 1;
+                else if (__builtin_add_overflow(rows, b0 - 1, &n0)) {
+                    RAD_ERR("%s: '%s' plane %u row count overflows", path_.c_str(), str(e.name), k);
+                    return RAD_E_FORMAT;
+                } else pr = n0 / b0;
+                if (b1 == 0) pc = 1;
+                else if (__builtin_add_overflow(cols, b1 - 1, &n1)) {
+                    RAD_ERR("%s: '%s' plane %u col count overflows", path_.c_str(), str(e.name), k);
+                    return RAD_E_FORMAT;
+                } else pc = n1 / b1;
+            }
+            const int64_t bits = rad_dtype_bits(ep.dtype);
+            int64_t rbits = 0, rbits7 = 0, want = 0;
+            if (pr < 0 || pc < 0 || bits <= 0 ||
+                __builtin_mul_overflow(bits, pc, &rbits) ||
+                __builtin_add_overflow(rbits, (int64_t)7, &rbits7) ||
+                __builtin_mul_overflow(pr, rbits7 / 8, &want) ||
+                (int64_t)p.bytes != want || p.offset % RAD_ALIGN_SUB != 0 || p.offset < e.offset ||
                 p.offset - e.offset > e.bytes || p.bytes > e.bytes - (p.offset - e.offset)) {
                 RAD_ERR("%s: '%s' plane %u ('%s') is %llu bytes at %llu; its encoding over "
                         "[%lld, %lld] makes it %lld, %u-aligned inside [%llu, %llu)",
@@ -644,7 +683,53 @@ int RadWriter::begin(const char* path) {
     }
 
     began_ = true;
+    resume_ = false;
     return RAD_OK;
+}
+
+/* A killed write resumed: neither file is truncated, so the planes the journal marked are still at
+ * their offsets. Its spill is kept as well (a kill before seal() leaves the blob there; the seal
+ * below rebases writes onto the target). The target's own tail is rewritten by finish(). */
+int RadWriter::begin_resume(const char* path) {
+    if (began_) return RAD_E_STATE;
+    if (!path || !*path) return RAD_E_INVAL;
+
+    path_       = path;
+    spill_path_ = path_ + ".blob.tmp";
+    sealed_ = late_ = false;
+
+    fd_out_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd_out_ < 0) { RAD_ERR("%s: %s", path_.c_str(), std::strerror(errno)); return RAD_E_IO; }
+
+    fd_spill_ = ::open(spill_path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    spill_base_ = 0;
+    if (fd_spill_ < 0) {
+        RAD_ERR("%s: %s", spill_path_.c_str(), std::strerror(errno));
+        ::close(fd_out_); fd_out_ = -1;
+        return RAD_E_IO;
+    }
+
+    began_ = true;
+    resume_ = true;
+    return RAD_OK;
+}
+
+/* After seal(): the weight's planes are already where finish() will find them. */
+int RadWriter::mark_weight_done(int64_t idx) {
+    if (!began_ || !sealed_ || idx < 0 || idx >= (int64_t)dir_.size()) return RAD_E_STATE;
+    for (uint32_t k = 0; k < dir_[idx].n_planes; ++k) {
+        const size_t pi = (size_t)(dir_[idx].plane_first + k);
+        written_[pi] = (int64_t)planes_[pi].bytes;
+    }
+    return RAD_OK;
+}
+
+/* Deliberate checkpoint: keep what was written for a resume, unlike abort()'s discard. */
+void RadWriter::abort_keep() {
+    if (fd_out_ >= 0)   ::close(fd_out_);
+    if (fd_spill_ >= 0) ::close(fd_spill_);
+    fd_out_ = fd_spill_ = -1;
+    began_ = append_ = resume_ = false;
 }
 
 void RadWriter::abort() {
@@ -666,7 +751,15 @@ void RadWriter::abort() {
         }
         if (fd_spill_ >= 0) ::close(fd_spill_);
         fd_out_ = fd_spill_ = -1;
-        began_ = append_ = false;
+        began_ = append_ = resume_ = false;
+        return;
+    }
+    if (resume_) {
+        /* A resumable write: both files hold every plane the journal marked, so keep them. */
+        if (fd_out_ >= 0)   ::close(fd_out_);
+        if (fd_spill_ >= 0) ::close(fd_spill_);
+        fd_out_ = fd_spill_ = -1;
+        began_ = resume_ = false;
         return;
     }
     if (fd_out_ >= 0)   ::close(fd_out_);

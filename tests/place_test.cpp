@@ -287,7 +287,7 @@ TEST(planner_stages_when_no_host_kernel_resolved) {
 
     /* Every staged unit has an exact deadline from the declared op order, and the prefetch
      * schedule is sorted by it. */
-    CHECK_EQ((int)p.prefetch.size(), 7);
+    REQUIRE_EQ((int)p.prefetch.size(), 7);
     for (size_t i = 1; i < p.prefetch.size(); ++i)
         CHECK(p.prefetch[i - 1].at_op <= p.prefetch[i].at_op);
     CHECK(p.prefetch[0].at_op > 0);
@@ -540,7 +540,7 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     c.vram_weights_mib = 26;
     /* The file staging reserve (four slots of the widest unit plus the read windows) and room
      * for two pooled experts. */
-    const int64_t reserve = 4 * (MiB + MiB / 2) + RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(MiB + MiB / 2, true);
     c.host_pool_mib = (reserve + 3 * MiB) / MiB;
     c.weights_disk_tier = true;
 
@@ -577,6 +577,18 @@ TEST(planner_reads_routed_experts_it_cannot_hold_from_the_container) {
     /* Residents, shadow slots and the two buffers fit the VRAM budget, so the mover cannot
      * overrun the pool. */
     CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead + p.file_stage_vram <= p.vram_budget);
+    /* The budget's file-tier VRAM floor covers the two layer buffers even when every expert of the
+     * largest layer spills to SSD, and lets a plan with only statics + file_stage_vram succeed. */
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    const int64_t fsv = file_stage_vram(wf);
+    CHECK(fsv >= p.file_stage_vram);
+    CHECK(fsv < expert_vram_floor(wf, 0));
+    Config c_min = c;
+    c_min.vram_weights_mib = (wf.statics + fsv + MiB - 1) / MiB;
+    Plan p_min;
+    CHECK_OK(Planner(PlannerInput{&f.prog, &c_min, 0, 1, nullptr, 0}).plan(&p_min));
+    CHECK(p_min.fits());
     /* The prefetch ring is unused for these; the file stager has its own buffers. */
     for (const SlabClass& sc : p.classes) CHECK_EQ(sc.n_stage, (int64_t)0);
 
@@ -1330,6 +1342,12 @@ bool published_matches(Mover& m, const Program& prog, rad_weight w,
 }
 }  /* namespace */
 
+/* A container file of this process's own in the working directory (which, unlike a tmpfs /tmp,
+ * takes O_DIRECT): place_test and place_test_card run side by side from one build directory. */
+static std::string own_file(const char* leaf) {
+    return std::string(leaf) + "." + std::to_string((long long)getpid());
+}
+
 TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     /* Three routed layers of four 20 MiB experts; 0 and 2 are popular and stay resident, so 1
      * and 3 of each layer are read from the container. This places resident bytes between
@@ -1354,20 +1372,18 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     }
     std::vector<uint8_t> img((size_t)off);
     for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
-    const std::string path = "place_test_file_tier.rad";
+    const std::string path = own_file("place_test_file_tier.rad");
     {
         FILE* fp = std::fopen(path.c_str(), "wb");
-        CHECK(fp != nullptr);
-        if (!fp) return;
+        REQUIRE(fp != nullptr);
         CHECK_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
         std::fclose(fp);
     }
     {
         DirectFile probe;
         if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
             std::remove(path.c_str());
-            return;
+            SKIP("the working directory has no O_DIRECT");
         }
     }
 
@@ -1379,7 +1395,7 @@ TEST(the_file_stager_reads_each_routed_layer_from_the_container) {
     c.placement = "expert_tiered";
     c.deterministic = true;          /* no shadow slots, so residents are exactly the fill's */
     c.vram_weights_mib = 210;
-    c.host_pool_mib = (4 * 21 * MiB + RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES) / MiB + 1;
+    c.host_pool_mib = file_stage_reserve(21 * MiB, true) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
     Plan p;
@@ -1556,12 +1572,9 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     const int L = 3;
     build_moe_layers(f, L, 4, 2 * MiB + 1000, MiB + 24);
     f.prog.meta.n_expert = 4;
-    const std::string path = "place_test_counts.rad";
+    const std::string path = own_file("place_test_counts.rad");
     const std::vector<uint8_t> img = write_container(f, path);
-    if (img.empty()) {
-        std::printf("  SKIP the working directory has no O_DIRECT\n");
-        return;
-    }
+    if (img.empty()) SKIP("the working directory has no O_DIRECT");
     std::vector<RadFileProfile> prof;
     for (int l = 0; l < L; ++l)
         for (int e = 0; e < 4; ++e)
@@ -1574,8 +1587,7 @@ TEST(the_file_stager_reads_a_layer_with_the_counts_its_own_router_wrote) {
     c.placement = "expert_tiered";
     c.deterministic = true;
     c.vram_weights_mib = 32;
-    c.host_pool_mib = (RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                       RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES) / MiB + 1;
+    c.host_pool_mib = file_stage_reserve(stride, true) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
     Plan p;
@@ -1750,12 +1762,9 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
     const int L = 3;
     build_moe_layers(f, L, 4, MiB + 1000, MiB / 2 + 24);
     f.prog.meta.n_expert = 4;
-    const std::string path = "place_test_cache.rad";
+    const std::string path = own_file("place_test_cache.rad");
     const std::vector<uint8_t> img = write_container(f, path);
-    if (img.empty()) {
-        std::printf("  SKIP the working directory has no O_DIRECT\n");
-        return;
-    }
+    if (img.empty()) SKIP("the working directory has no O_DIRECT");
     /* Rank order: layer 0's experts, then layer 1's, then layer 2's. Layer 0's four fill the
      * pool and the rest go to the file tier, so layer 0 has nothing there. The card holds the
      * embedding and the two file buffers; a resident would also need a hot-cache shadow slot,
@@ -1769,8 +1778,7 @@ TEST(a_full_pool_gives_back_its_coldest_unit_and_the_stager_reads_it_again) {
     Config c = base_config();
     c.placement = "expert_tiered";
     c.vram_weights_mib = 15;
-    const int64_t reserve = RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                            RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(stride, true);
     c.host_pool_mib = (reserve + 4 * stride) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
@@ -1882,11 +1890,9 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     const int L = 3;
     build_moe_layers(f, L, 4, MiB + 1000, MiB / 2 + 24);
     f.prog.meta.n_expert = 4;
-    const std::string path = "place_test_cache2.rad";
+    const std::string path = own_file("place_test_cache2.rad");
     const std::vector<uint8_t> img = write_container(f, path);
-    if (img.empty()) {
-        SKIP("the working directory has no O_DIRECT");
-    }
+    if (img.empty()) SKIP("the working directory has no O_DIRECT");
     /* Rank order: layer 0's experts, then layer 1's, then layer 2's. Layer 0's four fill the
      * pool and the rest go to the file tier, so layer 0 has nothing there. The card holds the
      * embedding and the two file buffers; a resident would also need a hot-cache shadow slot,
@@ -1900,8 +1906,7 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     Config c = base_config();
     c.placement = "expert_tiered";
     c.vram_weights_mib = 15;
-    const int64_t reserve = RAD_PLACE_FILE_STAGE_SLOTS * stride +
-                            RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES;
+    const int64_t reserve = file_stage_reserve(stride, true);
     c.host_pool_mib = (reserve + 4 * stride) / MiB + 1;
     c.weights_disk_tier = true;
     PlannerInput in{&f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size()};
@@ -2211,7 +2216,7 @@ TEST(every_lent_slot_is_filled_in_one_dispatch) {
             if (p >= st.top - st.bytes && p < st.top)
                 CHECK(p + r.hf.plan.classes[0].stride <= st.top - (int64_t)RAD_ALIGN_UNIT);
     }
-    CHECK_EQ((int64_t)at.size(), expect);
+    REQUIRE_EQ((int64_t)at.size(), expect);
     std::sort(at.begin(), at.end());
     for (size_t k = 1; k < at.size(); ++k)
         CHECK(at[k] - at[k - 1] >= r.hf.plan.classes[0].stride);
@@ -2312,34 +2317,6 @@ TEST(the_turnover_slots_stay_free_and_are_rebuilt_by_drops) {
     CHECK_EQ(r.m.stats().d2h_bytes, d2h);                          /* nothing crossed the link */
     CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 4) * r.hf.plan.classes[0].stride);
-
-    /* A staging step fills them (it swaps nothing, and a unit left out is one its stager must
-     * copy). The next ordinary step drops the two coldest again. */
-    CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
-    r.work.run(r.compute);
-    CHECK_OK(r.m.balance(&r.h, /*turnover=*/false));
-    for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) {
-        CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
-        r.work.run(r.compute);
-        CHECK_OK(r.m.balance(&r.h, false));
-    }
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
-    for (Deadline dl; (r.m.stats().dropped < 4 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.dispatch());
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
-    CHECK_EQ(r.m.stats().d2h_bytes, d2h);
-
-    /* While held, an idle tick fills them as a staging step does; once released, the next drops
-     * them. */
-    r.m.hold_turnover(true);
-    for (Deadline dl; (resident_count(r.h, r.hf.plan) < full || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.m.idle_tick(&r.h));
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full);
-    r.m.hold_turnover(false);
-    for (Deadline dl; (r.m.stats().dropped < 6 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
-        CHECK_OK(r.m.idle_tick(&r.h));
-    CHECK_EQ(resident_count(r.h, r.hf.plan), full - 2);
-    CHECK_EQ(r.m.stats().d2h_bytes, d2h);
 }
 
 namespace {
@@ -2375,7 +2352,7 @@ int stamp_units(LoanRig& r, bool check, int* bad) {
 }
 /* A full loan, every unit stamped, then one swap whose budgeted victim finds the pool full: the
  * promotion lands in a working slot and the victim takes the host copy of a lent unit. */
-int donate_once(LoanRig& r, bool held = false) {
+int donate_once(LoanRig& r) {
     RAD_TRY(stamp_units(r, false, nullptr));
     RAD_TRY(r.m.set_loan(Mover::kLendKV, Loan::kAll));
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();)
@@ -2392,10 +2369,8 @@ int donate_once(LoanRig& r, bool held = false) {
     sw.demote = cold;
     r.h.set_busy(hot, true);
     r.h.set_busy(cold, true);
-    r.m.hold_turnover(held);
     RAD_TRY(r.m.issue(sw, &r.h));
     for (Deadline dl; any_busy(r.h, r.hf.plan) && !dl.passed();) RAD_TRY(r.dispatch());
-    if (held) return r.h.tier(hot) == Tier::VRAM && r.h.tier(cold) == Tier::VRAM ? RAD_OK : RAD_E_STATE;
     return r.h.tier(hot) == Tier::VRAM && r.h.tier(cold) != Tier::VRAM ? RAD_OK : RAD_E_STATE;
 }
 }  /* namespace */
@@ -2472,8 +2447,7 @@ TEST(a_recall_moves_a_donor_whose_slots_are_still_in_quarantine) {
         if (hot < 0 && r.h.tier(u) != Tier::VRAM) hot = u;
         if (cold < 0 && r.h.tier(u) == Tier::VRAM && !r.loan.inside(r.addr(u))) cold = u;
     }
-    CHECK(hot >= 0 && cold >= 0);
-    if (hot < 0 || cold < 0) return;
+    REQUIRE(hot >= 0 && cold >= 0);
 
     CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
     r.work.run(r.compute);
@@ -2499,20 +2473,6 @@ TEST(a_recall_moves_a_donor_whose_slots_are_still_in_quarantine) {
     CHECK_EQ(bad, 0);
 }
 
-/* No donation while the turnover slots are held (through a prompt and the steps after it): the
- * demotion is starved and the budgeted victim stays. */
-TEST(a_held_turnover_takes_no_host_copy) {
-    LoanRig r(24);
-    r.turnover = 2;
-    CHECK_OK(r.build());
-    CHECK_OK(donate_once(r, /*held=*/true));
-    CHECK_EQ(r.m.stats().donated, (uint64_t)0);
-    CHECK(r.m.stats().starved_pool >= 1);
-    int bad = 0;
-    CHECK_OK(stamp_units(r, true, &bad));
-    CHECK_EQ(bad, 0);
-}
-
 /* A demotion of a unit with no slab slot is refused before it looks for a pool slot: with the
  * pool full that search takes a lent unit's host copy, which the refusal could not give back. */
 TEST(a_demotion_with_no_slab_slot_takes_no_host_copy) {
@@ -2525,8 +2485,7 @@ TEST(a_demotion_with_no_slab_slot_takes_no_host_copy) {
     int32_t pooled = -1;
     for (int32_t u = 0; u < (int32_t)r.hf.plan.units.size() && pooled < 0; ++u)
         if (r.hf.plan.units[(size_t)u].movable && r.h.tier(u) != Tier::VRAM) pooled = u;
-    CHECK(pooled >= 0);
-    if (pooled < 0) return;
+    REQUIRE(pooled >= 0);
 
     CHECK_OK(r.m.begin_dispatch(r.d++, &r.h));
     r.work.run(r.compute);
@@ -3289,14 +3248,11 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     b.n_tok = 128;
     st.set_ring(st.ring_full());
 
-    /* No next step: the end leaves everything home. staged() is read after the pass ends, so it
-     * outlives end_pass. */
-    CHECK(!st.staged());
+    /* No next step: the end leaves everything home. */
     st.set_next_prefill(false);
     CHECK(st.begin_pass(&b));
     run_pass();
     CHECK_OK(st.end_pass(compute));
-    CHECK(st.staged());
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
 
     /* The next step continues: the first `lead` layers go out at the end. */
@@ -3307,11 +3263,10 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     for (int l = 0; l < kL; ++l) CHECK(l < lead ? in_ring(l) : at_home(l));
     for (int l = 0; l < lead; ++l) CHECK(copies_hold_the_pool(l));
 
-    /* A draft pass neither arms nor returns them, and leaves staged() as the trunk pass set it. */
+    /* A draft pass neither arms nor returns them. */
     RadBatch d = b;
     d.draft_pass = -1;
     CHECK(!st.begin_pass(&d));
-    CHECK(st.staged());
     for (int l = 0; l < lead; ++l) CHECK(in_ring(l));
 
     /* The next armed trunk pass reads them in place and does not restage them at its first op. */
@@ -3340,7 +3295,6 @@ TEST(the_stager_stages_the_next_steps_first_layers_and_never_the_draft_head) {
     /* A trunk pass too small to arm returns everything home before resolving a table. */
     b.n_tok = 8;
     CHECK(!st.begin_pass(&b));
-    CHECK(!st.staged());
     for (int l = 0; l < kL; ++l) CHECK(at_home(l));
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
@@ -3736,6 +3690,95 @@ TEST(embedding_ram_goes_to_the_pinned_pool_read_in_place_and_costs_no_vram) {
     CHECK_OK(Planner(in).plan(&plan2));
     CHECK(plan2.weight[emb].tier == Tier::VRAM);
     CHECK_EQ(plan2.embedding_host_bytes, 0ll);
+}
+
+/* A quantised token table as plugin/exl3i serves it: several model-level weights, each read only by
+ * its gather (embed_tq: the codes, a scale per 128 columns and a codebook; embed_exl3i: the record,
+ * suh and svh). Each is a table, and with the embedding in RAM all of them leave the statics for the
+ * host pool. The layers and the head are build_dense_lookup's, without its plain table. */
+std::vector<rad_weight> build_dense_quantised(Fixture& f, const char* gather) {
+    const std::vector<rad_weight> t = {
+        f.weight("token_embd.codes", 3 * MiB, RAD_ACCESS_VOCAB, -1, -1),
+        f.weight("token_embd.scale", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1),
+        f.weight("token_embd.table", 1 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1),
+    };
+    f.op(gather, t, true);
+    for (int l = 0; l < 2; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_down.weight", 4 * MiB,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, false);
+    }
+    const rad_weight o = f.weight("output.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("logits_gemm", {o}, false);
+    return t;
+}
+
+TEST(a_quantised_token_table_s_planes_are_tables_by_their_gather) {
+    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+        Fixture f;
+        const std::vector<rad_weight> t = build_dense_quantised(f, gather);
+        for (rad_weight w : t) CHECK(is_embedding_table(f.prog, w));
+        CHECK(!is_embedding_table(f.prog, (rad_weight)(f.prog.weights.size() - 1)));   /* the head */
+
+        WeightFootprint fp;
+        weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+        CHECK_EQ(fp.embedding, 5 * MiB);
+        CHECK_EQ(fp.hosted, 0ll);
+        CHECK_EQ(fp.statics, 2 * 4 * MiB + 1 * MiB + 5 * MiB);
+        weight_footprint(f.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+        CHECK_EQ(fp.embedding, 5 * MiB);
+        CHECK_EQ(fp.hosted, 5 * MiB);
+        CHECK_EQ(fp.statics, 2 * 4 * MiB + 1 * MiB);
+    }
+}
+
+/* The reader test stays strict: a plane another op reads too is not a table and stays with the
+ * statics (as a tied head keeps the plain table on the card), while its sibling planes still are;
+ * and a weight two different gathers read is no table either. */
+TEST(a_quantised_table_s_plane_another_op_reads_stays_on_the_card) {
+    Fixture f;
+    const rad_weight c = f.weight("token_embd.codes", 3 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    const rad_weight s = f.weight("token_embd.scale", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    const rad_weight m = f.weight("mixed.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed_tq", {c, s}, true);
+    f.op("logits_gemm", {c}, false);
+    f.op("embed_lookup", {m}, false);
+    f.op("embed_exl3i", {m}, true);
+    CHECK(!is_embedding_table(f.prog, c));
+    CHECK(is_embedding_table(f.prog, s));
+    CHECK(!is_embedding_table(f.prog, m));
+
+    WeightFootprint fp;
+    weight_footprint(f.prog, &fp, TablePlacement::Ram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.embedding, 1 * MiB);
+    CHECK_EQ(fp.hosted, 1 * MiB);
+    CHECK_EQ(fp.statics, 3 * MiB + 1 * MiB);
+}
+
+/* Planned with the embedding in RAM, every plane of a quantised table goes to the pinned pool and
+ * is read in place, as the plain table is; the layers and the head stay on the card. */
+TEST(a_quantised_token_table_goes_to_the_pinned_pool_read_in_place) {
+    for (const char* gather : { "embed_tq", "embed_exl3i" }) {
+        Fixture f;
+        const std::vector<rad_weight> t = build_dense_quantised(f, gather);
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.vram_weights_mib = 9;           /* exactly the layers and the head */
+        cfg.host_pool_mib = 8;
+        cfg.embedding_placement = TablePlacement::Ram;
+        cfg.embedding_resolved = TablePlacement::Ram;
+        Plan plan;
+        PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+        CHECK_OK(Planner(in).plan(&plan));
+        for (rad_weight w : t) {
+            CHECK(plan.weight[w].tier == Tier::HostPinned);
+            CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
+            CHECK(!plan.units[(size_t)plan.weight[w].unit].movable);
+        }
+        CHECK_EQ(plan.embedding_host_bytes, 5 * MiB);
+        for (rad_weight w = t.back() + 1; (size_t)w < f.prog.weights.size(); ++w)
+            CHECK(plan.weight[w].tier == Tier::VRAM);
+    }
 }
 
 /* The embedding gets its own room: the resolver sizes Config::embedding_host_mib on top of
@@ -4814,6 +4857,59 @@ TEST(the_draft_floor_charges_only_the_trunk) {
     /* No drafter: the two floors agree. */
     wf.draft_experts = 0;
     CHECK_EQ(expert_vram_floor_draft_hosted(wf, 80), expert_vram_floor(wf, 80));
+}
+
+TEST(heat_engine_does_not_promote_non_resident_evictable_unit) {
+    HeatFixture hf;
+    HeatEngine h;
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    CHECK_OK(h.init(hf.plan, hp));
+    REQUIRE(h.enabled());
+
+    /* Pick a pooled (non-resident) expert unit and mark it non-movable + evictable. */
+    int32_t u = -1, ex = -1;
+    for (int32_t e = 0; e < 8; ++e) {
+        const int32_t cand = hf.unit_of_expert(e);
+        if (cand >= 0 && hf.plan.units[(size_t)cand].tier != Tier::VRAM) {
+            u = cand;
+            ex = e;
+            break;
+        }
+    }
+    REQUIRE(u >= 0);
+
+    h.set_movable(u, false);
+    h.set_evictable(u, true);
+    const int32_t ids[] = { ex };
+    const int32_t counts[] = { 1000 };
+    for (int i = 0; i < 16; ++i) h.observe_ids(0, ids, counts, 1);
+    std::vector<Swap> sw;
+    h.step(&sw);
+    for (const Swap& s : sw) CHECK(s.promote != u);
+
+    /* Control: once marked movable again, the same hot unit is promoted. */
+    h.set_movable(u, true);
+    sw.clear();
+    h.step(&sw);
+    bool promoted = false;
+    for (const Swap& s : sw)
+        if (s.promote == u) promoted = true;
+    CHECK(promoted);
+}
+
+TEST(file_stage_reserve_budgets_zero_region_and_vram_floor_for_non_routed) {
+    const int64_t widest = 4 * MiB;
+    CHECK_EQ(file_stage_reserve(widest, /*routed=*/true),
+             RAD_PLACE_FILE_STAGE_SLOTS * widest +
+                 RAD_PLACE_FILE_WINDOWS * RAD_PLACE_FILE_WINDOW_BYTES +
+                 RAD_PLACE_FILE_ZERO_BYTES);
+    CHECK_EQ(file_stage_reserve(widest, /*routed=*/false),
+             RAD_PLACE_FILE_STAGE_SLOTS * widest);
+    WeightFootprint dense;
+    dense.layer_unit_max = widest;
+    dense.routed = false;
+    CHECK_EQ(file_stage_vram(dense), 0);
 }
 
 RAD_TEST_MAIN()

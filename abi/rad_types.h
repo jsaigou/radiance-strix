@@ -16,7 +16,8 @@ extern "C" {
 
 /* ------------------------------------------------------------------ status */
 /* Zero is success. Negative is failure, and the value names its class so a caller can report it.
- * A kernel returning negative at issue is a selection bug, not a runtime condition (spec.md §17). */
+ * A kernel returning negative at issue is a selection bug, not a runtime condition (spec.md
+ * §17). */
 enum {
     RAD_OK              =  0,
     RAD_E_SHAPE         = -1,   /* geometry this instantiation does not serve */
@@ -134,6 +135,12 @@ enum {
     RAD_FP6E3M2 = 36,   /* OCP FP6: 1-3-2, bias 3, no inf or nan, max 28 */
     RAD_U16     = 37,
 
+    /* Cache rows, not element types: the rotated int4 and int6 KV caches (abi/rad_kv_i4r.h), whose
+     * row in a head is head_dim + 4 and 1.5 head_dim + 4 bytes (rad_kv_row_elems). Their elements
+     * are those bytes. */
+    RAD_I4R     = 38,
+    RAD_I6R     = 39,
+
     RAD_DT_PLUGIN_BASE = 256
 };
 /* The dtype table, in the header for the reason given above rad_strerror.
@@ -177,6 +184,8 @@ static const RadDtRow rad_dt_table[] = {
     { RAD_FP6E2M3, "fp6_e2m3",  6 },
     { RAD_FP6E3M2, "fp6_e3m2",  6 },
     { RAD_U16,     "u16",      16 },
+    { RAD_I4R,     "i4r",       8 },
+    { RAD_I6R,     "i6r",       8 },
 };
 enum { RAD_DT_TABLE_N = (int)(sizeof(rad_dt_table) / sizeof(rad_dt_table[0])) };
 
@@ -277,7 +286,8 @@ typedef struct RadParam {
 #define RAD_INT(k, v)      ((RadParam){ (k), RAD_P_INT,   (long long)(v), 0, 0, 0.0 })
 #define RAD_STR(k, v)      ((RadParam){ (k), RAD_P_STR,   0, 0, (v), 0.0 })
 #define RAD_F64(k, v)      ((RadParam){ (k), RAD_P_F64,   0, 0, 0, (double)(v) })
-#define RAD_RANGE(k, lo, hi) ((RadParam){ (k), RAD_P_RANGE, (long long)(lo), (long long)(hi), 0, 0.0 })
+#define RAD_RANGE(k, lo, hi) \
+    ((RadParam){ (k), RAD_P_RANGE, (long long)(lo), (long long)(hi), 0, 0.0 })
 
 /* ------------------------------------------------------------------ constraints */
 /* A kernel's necessary condition on a geometry, deliberately not sufficient: strides,

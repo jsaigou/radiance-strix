@@ -91,25 +91,12 @@
 
 #include "rad_block_attn_gated_fp8.h"
 #include "rad_block_mlp_fp8.h"
+#include "rad_block_mtp_q.h"     /* mtp_draft_head_q2(), which upstream keeps there */
 #include "rad_block_vit.h"
 #include "rad_spechub.h"
 
 namespace rad {
 namespace arch {
-
-/* Declares the name map of the 2-bit draft head `head` (the checkpoint lm_head `lm` under its own
- * name, quantised by a recipe to u2 codes with an f16 scale and u8 zero per group of 128) and
- * returns whether the model holds it at two bits. If not (no such recipe), draft rounds read the
- * bf16 head.
- *
- * Called once by the plugin, before it declares the head's buffers; the block infers the answer
- * from whether those buffers exist. */
-inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm) {
-    if (!head || !lm) return false;
-    if (map_copy(b, head, lm) < 0) return false;
-    RadEncoding e{};
-    return weight_enc(b, head, &e) && e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
-}
 
 /* Templated on the feed-forward, since the head mirrors a trunk layer, which is dense or routed
  * by model (Qwen3.6-35B-A3B's `mtp.layers.0` has `mlp.experts.*`, `mlp.gate` and a shared expert).
@@ -512,7 +499,7 @@ inline void MtpBlockFP8<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
 }
 
 /* The dense head (SwiGLU feed-forward). The routed one is MtpBlockFP8<MoeFP8>, named by the
- * plugin that needs it; this header does not include rad_block_moe_fp8.h. */
+ * plugin that needs it; this header does not include rad_block_moe_q.h. */
 using MtpFP8 = MtpBlockFP8<MlpFP8>;
 
 }  /* namespace arch */

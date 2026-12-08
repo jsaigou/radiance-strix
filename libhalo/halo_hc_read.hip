@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -1300,7 +1301,7 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     const RadTensor* rs   = halo_opt(a, HCR_RS);
     const long long n = p.n, hc = p.hc, lr = p.lr, HN = p.HN, band = p.rows;
     /* The instantiated shape: Qwen3.8-Flash-Next's (four streams, lowrank 320). */
-    if (hc != 4 || lr != 320 || n % 128) return 1;
+    if (hc != 4 || (lr != 320 && lr != 256) || n % 128) return 1;
     /* The decode form's K slices: as many as kHcfDecS, each a whole number of staged groups and
      * at most kHcfSubMax of them. */
     const long long nsub = HN / kHcfSub;
@@ -1369,6 +1370,8 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     const int i8 = (q && q->dtype == RAD_I8) ? 1 : 0;
     uint16_t* Dd = (uint16_t*)(P + (long)(dec ? S : hc) * pslice);
 
+    auto hcf_go = [&](auto lrc) -> int {
+    constexpr int LR = decltype(lrc)::value;
     if (!dec) {
         /* W_up decoded once to a scaled f16 plane for the up kernel. W_down stays coded: its
          * fragments decoded from LDS measured faster than f16 ones read from the plane in L2
@@ -1389,13 +1392,13 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
             const int sr = (int)std::min(kHcfSlice, rows - r0);
             const uint16_t* hs = hp + r0 * hrow;
             hcf_stats_kernel<<<dim3((unsigned)hc, (unsigned)sr), 256, 0, st>>>(hs, hrow, scs, (int)n, eps);
-            hcf_down_pf_kernel<320><<<dim3((unsigned)((sr + 63) / 64), (unsigned)hc), 256, 0, st>>>(
+            hcf_down_pf_kernel<LR><<<dim3((unsigned)((sr + 63) / 64), (unsigned)hc), 256, 0, st>>>(
                 hs, hrow, wp, wadd, scs, dp, dld, ip, P, pslice, pw, sr, (int)n, (int)hc, (int)HN,
                 (int)lr);
             const long nout = (long)sr * (lr + (injp ? hc : 0));
             hcf_dsum_kernel<<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(
                 P, pslice, pw, (int)hc, Dd, injp ? injp + r0 * irow : nullptr, irow, sr, (int)hc, (int)lr);
-            hcf_upmix_kernel<2, 4, 320, true><<<dim3((unsigned)((sr + 31) / 32), (unsigned)(n / 128)), 256,
+            hcf_upmix_kernel<2, 4, LR, true><<<dim3((unsigned)((sr + 31) / 32), (unsigned)(n / 128)), 256,
                                                  smem, st>>>(
                 Dd, nullptr, 0, 0, 0, upp, uld, Wup, hs, hrow, wp, wadd, scs, xp + r0 * xrow, xrow,
                 qp ? qp + r0 * qrow : nullptr, qsp ? qsp + r0 * srow : nullptr, qrow, srow,
@@ -1449,11 +1452,11 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
         /* Sixteen waves, two quarters of W_up in flight, d summed from the partials in the
          * kernel: twenty blocks a call, one a WGP, so each block's loads in flight set the pace. */
         if (chain)
-            hcf_upmix_kernel<1, 4, 320, false, 16, true, r4dchain><<<ugrid, 512, smem, st>>>(
+            hcf_upmix_kernel<1, 4, LR, false, 16, true, r4dchain><<<ugrid, 512, smem, st>>>(
                 nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp,
                 qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
         else
-            hcf_upmix_kernel<1, 4, 320, false, 16, true><<<ugrid, 512, smem, st>>>(
+            hcf_upmix_kernel<1, 4, LR, false, 16, true><<<ugrid, 512, smem, st>>>(
                 nullptr, P, pslice, pw, S, upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp,
                 qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
         return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
@@ -1462,12 +1465,15 @@ static int hcf_launch(const RadArgs* a, RadStream s, const HcPlan& p, float eps,
     hcf_dsum_kernel<<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(P, pslice, pw, S, Dd, injp,
                                                                          irow, (int)rows, (int)hc,
                                                                          (int)lr);
-#define HCF_UP(RT) hcf_upmix_kernel<RT, 4, 320, false><<<ugrid, 256, smem, st>>>(Dd, nullptr, 0, 0, 0, \
+#define HCF_UP(RT) hcf_upmix_kernel<RT, 4, LR, false><<<ugrid, 256, smem, st>>>(Dd, nullptr, 0, 0, 0, \
         upp, uld, Wup, hp, hrow, wp, wadd, scs, xp, xrow, qp, qsp, qrow, srow, rqp, rsp, rqrow, \
         rsrow, (int)rows, (int)n, i8)
     if (RTu == 1) HCF_UP(1); else HCF_UP(2);
 #undef HCF_UP
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
+    };
+    if (lr == 256) return hcf_go(std::integral_constant<int, 256>{});
+    return hcf_go(std::integral_constant<int, 320>{});
 }
 
 extern "C" int halo_rad_hc_read(const RadArgs* a, RadStream s) {

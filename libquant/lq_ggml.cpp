@@ -6,63 +6,19 @@
  * weights and imatrix therefore hold the same numbers, but the container stores a generic encoding
  * instead of a block layout tied to one kernel family.
  *
- * ===================================================================== The planes
  *
- * Each type's planes, in order. [R x C] is a TILED plane's block, {R x C} a TABLE's extents, * a
- * whole extent; d and dmin are the block's f16 super-scales, copied bit for bit.
- *
- *   q8_0     codes i8; scale f16 [1x32] = d
- *   q4_0     codes i4 = q-8; scale f16 [1x32] = d
- *   q5_0     codes i5 = q-16; scale f16 [1x32] = d
- *   q4_1     codes u4; scale f16 [1x32] = d; min f16 [1x32] = -m
- *   q5_1     codes u5; scale f16 [1x32] = d; min f16 [1x32] = -m
- *   q2_K     codes u2; scale u4 [1x16]; scale.1 f16 [1x256] = d; min u4 [1x16]; min.1 f16 = dmin
- *   q3_K     codes i3 = q-4 (two low bits and the hmask bit); scale i6 [1x16] = sc-32;
- *            scale.1 f16 [1x256] = d
- *   q4_K     codes u4; scale u6 [1x32]; scale.1 f16 [1x256] = d; min u6 [1x32]; min.1 f16 = dmin
- *   q5_K     codes u5; otherwise as q4_K
- *   q6_K     codes i6 = q-32; scale i8 [1x16]; scale.1 f16 [1x256] = d
- *   iq4_nl   codes u4; table i8 {1x16} = kvalues_iq4nl; scale f16 [1x32] = d
- *   iq4_xs   codes u4; table i8 {1x16}; scale i6 [1x32] = ls-32; scale.1 f16 [1x256] = d
- *   iq2_xxs  codes u8 [1x8]; grid u8 {256x8}; signs u1; scale u5 [1x32] = 2ls+1;
- *            scale.1 f16 [1x256] = d; scale.2 f32 [*x*] = 1/8
- *   iq2_xs   codes u9 [1x8]; grid u8 {512x8}; signs u1; scale u5 [1x16] = 2ls+1; scale.1, scale.2
- *            as iq2_xxs
- *   iq2_s    codes u10 [1x8]; grid u8 {1024x8}; signs u1; scale u5 [1x16] = 2ls+1; scale.1,
- *            scale.2 as iq2_xxs
- *   iq3_xxs  codes u8 [1x4]; grid u8 {256x4}; signs u1; scale u5 [1x32] = 2ls+1;
- *            scale.1 f16 [1x256] = d; scale.2 f32 [*x*] = 1/4
- *   iq3_s    codes u9 [1x4]; grid u8 {512x4}; signs u1; scale u5 [1x32] = 2ls+1;
- *            scale.1 f16 [1x256] = d
- *   iq1_s    codes u11 [1x8]; grid i8 {2048x8}; scale u4 [1x32] = 2ls+1; scale.1 f16 [1x256] = d;
- *            zero bf16 [1x32] = -delta
- *   iq1_m    codes u11 [1x8]; grid i8 {2048x8}; scale u4 [1x16] = 2ls+1; scale.1 f16 [1x256] = d
- *            (assembled from the scale words' top nibbles); zero bf16 [1x8] = -delta
- *
- * Each line is llama.cpp's dequantize_row_<type> rewritten in the affine order (q = code | grid |
- * table, negated by its sign, less its zero, times every scale level, less every min level):
- * q4_1's `q*d + m` is `q*d - (-m)`, iq1's `dl*(grid + delta)` is `(grid - (-delta))*scale*d`, and
- * the IQ2/IQ3 `d*(0.5 + ls)*0.25` is `(2ls+1)*d/8`. Nothing is rounded: every plane holds a block
- * value exactly, so the planes convert back to the same GGUF blocks.
- *
- * The 1/8 and 1/4 are a per-tensor level, not folded into d. d/8 in f16 is exact only while it
- * stays normal (d >= 2^-11), and an IQ2 d is about a super-block's largest value over 155. On
- * Gaussian weights with std 0.02, typical for transformer linears, 98-100% of IQ2 and IQ3_XXS
- * super-blocks have d/8 or d/4 below f16's normal range and would lose up to three bits of scale.
- * As an f32 [*x*] constant the factor costs four bytes per tensor and multiplies exactly.
- *
- * Every product in the decode is exact in f32, so the affine order (code * sub-scale * d, where
- * llama.cpp forms d * sub-scale first) reproduces llama.cpp's dequantised values bit for bit. d is
- * an f16 with 11 significant bits and a code or grid value times its sub-scale has at most 12
- * (q6_K's 31 x 127 and iq4_xs's 127 x 31 are the widest), so no product rounds in either order.
- * Only the min subtraction (q4_1, q5_1, q2_K, q4_K, q5_K) rounds, once, on the same two operands.
+ * The planes each type writes, and the unpacking of a row's blocks into them, live in
+ * lq_ggml_planes.cpp, shared with the core's GGUF import.
  */
 #include "lq_ggml.h"
+#include "lq_ggml_planes.h"
 #include "lq_ggml_port.h"
+#include "lq_ggml_gpu.h"
 #include "lq_quant.h"
 #include "rad_plugin.h"
 
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -74,7 +30,6 @@ namespace {
 using namespace lq::ggml;
 
 /* ================================================================== writing a plane row */
-
 /* Writes a plane row front to back, `bits` per element, lowest bits first (rad_encoding.h's bit
  * stream). 32 bits go out at a time and the tail on flush(), so each byte is stored exactly once
  * and never read back; this does not rely on the row arriving zeroed. */
@@ -98,39 +53,32 @@ class Bits {
         for (; n_ > 0; n_ -= 8, acc_ >>= 8) *p_++ = (uint8_t)acc_;
         n_ = 0;
     }
-
   private:
     uint8_t* p_;
     uint64_t acc_ = 0;
     int      n_ = 0;
 };
-
 /* Element i of a 16-bit plane row, the f16 or bf16 bits as they are. */
 inline void put16(uint8_t* row, int64_t i, uint16_t h) {
     row[2 * i] = (uint8_t)h;
     row[2 * i + 1] = (uint8_t)(h >> 8);
 }
-
 /* Two 4-bit codes per byte, element 2k low; q[] holds a block's codes in value order. */
 inline void put_nibbles(uint8_t* row, const uint8_t* q, int n) {
     for (int k = 0; k < n / 2; ++k)
         row[k] = (uint8_t)((q[2 * k] & 15) | ((q[2 * k + 1] & 15) << 4));
 }
-
 inline uint32_t le32(const uint8_t* p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
-
 /* iq1's delta as the zero the affine order subtracts: zero = -delta, delta = -1/8 when the bit is
  * set and +1/8 when it is not. 0x3E00 and 0xBE00 are +-0.125 in bf16, exactly. */
 inline uint16_t iq1_zero(bool negative_delta) { return negative_delta ? 0x3E00 : 0xBE00; }
-
 /* ================================================================== unpacking a row's blocks
  *
  * Each unpack_<type> reads the `nb` blocks of one row and writes plane i's row at row[i]. A TABLE
  * or per-tensor plane's slot is null; write_shared writes those once per call. The index
  * arithmetic inverts the type's dequantize_row_<type>, value by value. */
-
 void unpack_q8_0(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q8_0* b = (const block_q8_0*)v;
     for (int64_t i = 0; i < nb; ++i) {
@@ -138,7 +86,6 @@ void unpack_q8_0(const void* v, int64_t nb, uint8_t* const* row) {
         put16(row[1], i, b[i].d);
     }
 }
-
 /* q4_0 and iq4_nl share the 32-value nibble order: value j of a block is the low nibble of qs[j],
  * value j+16 the high one. */
 inline void nibbles32(const uint8_t* qs, uint8_t* q) {
@@ -147,7 +94,6 @@ inline void nibbles32(const uint8_t* qs, uint8_t* q) {
         q[j + 16] = qs[j] >> 4;
     }
 }
-
 void unpack_q4_0(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q4_0* b = (const block_q4_0*)v;
     uint8_t q[QK4_0];
@@ -158,7 +104,6 @@ void unpack_q4_0(const void* v, int64_t nb, uint8_t* const* row) {
         put16(row[1], i, b[i].d);
     }
 }
-
 void unpack_q4_1(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q4_1* b = (const block_q4_1*)v;
     uint8_t q[QK4_1];
@@ -169,14 +114,12 @@ void unpack_q4_1(const void* v, int64_t nb, uint8_t* const* row) {
         put16(row[2], i, (uint16_t)(b[i].m ^ 0x8000u));
     }
 }
-
 /* q5_0 and q5_1: the fifth bit of value j is bit j of qh. */
 inline void fives32(const uint8_t* qs, const uint8_t* qh4, uint8_t* q) {
     const uint32_t qh = le32(qh4);
     nibbles32(qs, q);
     for (int j = 0; j < 32; ++j) q[j] |= (uint8_t)(((qh >> j) & 1u) << 4);
 }
-
 void unpack_q5_0(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q5_0* b = (const block_q5_0*)v;
     Bits c(row[0]);
@@ -188,7 +131,6 @@ void unpack_q5_0(const void* v, int64_t nb, uint8_t* const* row) {
     }
     c.flush();
 }
-
 void unpack_q2_0(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q2_0* b = (const block_q2_0*)v;
     Bits c(row[0]);
@@ -199,7 +141,6 @@ void unpack_q2_0(const void* v, int64_t nb, uint8_t* const* row) {
     }
     c.flush();
 }
-
 void unpack_q5_1(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q5_1* b = (const block_q5_1*)v;
     Bits c(row[0]);
@@ -212,12 +153,10 @@ void unpack_q5_1(const void* v, int64_t nb, uint8_t* const* row) {
     }
     c.flush();
 }
-
 /* q2_K and q3_K: value v's two low bits are bits 2*((v%128)/32) of qs[32*(v/128) + v%32]. */
 inline uint32_t k_low2(const uint8_t* qs, int v) {
     return (uint32_t)(qs[32 * (v / 128) + v % 32] >> (2 * ((v % 128) / 32))) & 3u;
 }
-
 void unpack_q2_K(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q2_K* b = (const block_q2_K*)v;
     Bits c(row[0]), s(row[1]), m(row[3]);
@@ -234,7 +173,6 @@ void unpack_q2_K(const void* v, int64_t nb, uint8_t* const* row) {
     s.flush();
     m.flush();
 }
-
 void unpack_q3_K(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q3_K* b = (const block_q3_K*)v;
     Bits c(row[0]), s(row[1]);
@@ -254,7 +192,6 @@ void unpack_q3_K(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 /* q4_K and q5_K: value v's low four bits are a nibble of qs[32*(v/64) + v%32], the low one for
  * the first 32 of each 64; q5_K's fifth is bit v/32 of qh[v%32]. The 6-bit scale and min of
  * sub-block j are get_scale_min_k4's. */
@@ -262,7 +199,6 @@ inline uint32_t k_low4(const uint8_t* qs, int v) {
     const uint8_t q = qs[32 * (v / 64) + v % 32];
     return (uint32_t)((v % 64) < 32 ? q & 15 : q >> 4);
 }
-
 inline void k4_scale_min(int j, const uint8_t* q, uint32_t* d, uint32_t* m) {
     if (j < 4) {
         *d = q[j] & 63u;
@@ -272,7 +208,6 @@ inline void k4_scale_min(int j, const uint8_t* q, uint32_t* d, uint32_t* m) {
         *m = (uint32_t)(q[j + 4] >> 4) | ((uint32_t)(q[j - 0] >> 6) << 4);
     }
 }
-
 void unpack_q4_K(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q4_K* b = (const block_q4_K*)v;
     Bits s(row[1]), m(row[3]);
@@ -292,7 +227,6 @@ void unpack_q4_K(const void* v, int64_t nb, uint8_t* const* row) {
     s.flush();
     m.flush();
 }
-
 void unpack_q5_K(const void* v, int64_t nb, uint8_t* const* row) {
     const block_q5_K* b = (const block_q5_K*)v;
     Bits c(row[0]), s(row[1]), m(row[3]);
@@ -312,7 +246,6 @@ void unpack_q5_K(const void* v, int64_t nb, uint8_t* const* row) {
     s.flush();
     m.flush();
 }
-
 /* q6_K: in each 128 values, quarter t of 32 takes its low four bits from ql[64n + l (+32 for odd
  * t)] (the high nibble for t >= 2) and its top two from bits 2t of qh[32n + l]. */
 void unpack_q6_K(const void* v, int64_t nb, uint8_t* const* row) {
@@ -332,7 +265,6 @@ void unpack_q6_K(const void* v, int64_t nb, uint8_t* const* row) {
     }
     c.flush();
 }
-
 void unpack_iq4_nl(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq4_nl* b = (const block_iq4_nl*)v;
     uint8_t q[QK4_NL];
@@ -342,7 +274,6 @@ void unpack_iq4_nl(const void* v, int64_t nb, uint8_t* const* row) {
         put16(row[2], i, b[i].d);
     }
 }
-
 void unpack_iq4_xs(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq4_xs* b = (const block_iq4_xs*)v;
     Bits s(row[2]);
@@ -360,7 +291,6 @@ void unpack_iq4_xs(const void* v, int64_t nb, uint8_t* const* row) {
     }
     s.flush();
 }
-
 /* IQ2 and IQ3: a sign byte covers eight values, bit j for value j. That is the u1 plane's own
  * order, so a group of eight's signs is one byte of it. */
 void unpack_iq2_xxs(const void* v, int64_t nb, uint8_t* const* row) {
@@ -381,7 +311,6 @@ void unpack_iq2_xxs(const void* v, int64_t nb, uint8_t* const* row) {
     }
     s.flush();
 }
-
 void unpack_iq2_xs(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq2_xs* b = (const block_iq2_xs*)v;
     Bits c(row[0]), s(row[3]);
@@ -400,7 +329,6 @@ void unpack_iq2_xs(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 void unpack_iq2_s(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq2_s* b = (const block_iq2_s*)v;
     Bits c(row[0]), s(row[3]);
@@ -419,7 +347,6 @@ void unpack_iq2_s(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 void unpack_iq3_xxs(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq3_xxs* b = (const block_iq3_xxs*)v;
     Bits s(row[3]);
@@ -436,7 +363,6 @@ void unpack_iq3_xxs(const void* v, int64_t nb, uint8_t* const* row) {
     }
     s.flush();
 }
-
 void unpack_iq3_s(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq3_s* b = (const block_iq3_s*)v;
     Bits c(row[0]), s(row[3]);
@@ -453,7 +379,6 @@ void unpack_iq3_s(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 void unpack_iq1_s(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq1_s* b = (const block_iq1_s*)v;
     Bits c(row[0]), s(row[2]);
@@ -470,7 +395,6 @@ void unpack_iq1_s(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 void unpack_iq1_m(const void* v, int64_t nb, uint8_t* const* row) {
     const block_iq1_m* b = (const block_iq1_m*)v;
     Bits c(row[0]), s(row[2]);
@@ -500,18 +424,16 @@ void unpack_iq1_m(const void* v, int64_t nb, uint8_t* const* row) {
     c.flush();
     s.flush();
 }
-
 /* ================================================================== the types */
 
 typedef size_t (*QuantizeFn)(const float*, void*, int64_t, int64_t, const float*);
-typedef void (*UnpackFn)(const void* blocks, int64_t nb, uint8_t* const* row);
 
 struct Kind {
     const char* name;      /* as llama.cpp spells it */
     ggml_type   type;
     int64_t     block;     /* values one GGUF block covers */
     QuantizeFn  quantize;
-    UnpackFn    unpack;
+    UnpackFn    unpack;    /* NULL for a type with no plane layout here */
 };
 
 const Kind kKinds[] = {
@@ -536,141 +458,6 @@ const Kind kKinds[] = {
     { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   quantize_iq1_s,   unpack_iq1_s },
     { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   quantize_iq1_m,   unpack_iq1_m },
 };
-
-/* The encoding a type writes, plane for plane as listed in the file header. */
-RadEncoding encoding_of(ggml_type t) {
-    RadEncoding e;
-    rad_enc_clear(&e);
-    rad_enc_copy_str(e.scheme, "affine");
-    auto plane = [&](const char* role, uint32_t dt, int64_t bc) {
-        rad_enc_add_plane(&e, role, dt, 1, bc);
-    };
-    switch (t) {
-        case GGML_TYPE_Q8_0:
-            plane("codes", RAD_I8, 1);
-            plane("scale", RAD_F16, 32);
-            break;
-        case GGML_TYPE_Q4_0:
-            plane("codes", RAD_I4, 1);
-            plane("scale", RAD_F16, 32);
-            break;
-        case GGML_TYPE_Q5_0:
-            plane("codes", RAD_I5, 1);
-            plane("scale", RAD_F16, 32);
-            break;
-        case GGML_TYPE_Q2_0:
-            plane("codes", RAD_U2, 1);
-            plane("scale", RAD_F16, 64);
-            break;
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_1:
-            plane("codes", t == GGML_TYPE_Q4_1 ? RAD_U4 : RAD_U5, 1);
-            plane("scale", RAD_F16, 32);
-            plane("min", RAD_F16, 32);
-            break;
-        case GGML_TYPE_Q2_K:
-            plane("codes", RAD_U2, 1);
-            plane("scale", RAD_U4, 16);
-            plane("scale.1", RAD_F16, 256);
-            plane("min", RAD_U4, 16);
-            plane("min.1", RAD_F16, 256);
-            break;
-        case GGML_TYPE_Q3_K:
-            plane("codes", RAD_I3, 1);
-            plane("scale", RAD_I6, 16);
-            plane("scale.1", RAD_F16, 256);
-            break;
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-            plane("codes", t == GGML_TYPE_Q4_K ? RAD_U4 : RAD_U5, 1);
-            plane("scale", RAD_U6, 32);
-            plane("scale.1", RAD_F16, 256);
-            plane("min", RAD_U6, 32);
-            plane("min.1", RAD_F16, 256);
-            break;
-        case GGML_TYPE_Q6_K:
-            plane("codes", RAD_I6, 1);
-            plane("scale", RAD_I8, 16);
-            plane("scale.1", RAD_F16, 256);
-            break;
-        case GGML_TYPE_IQ4_NL:
-            plane("codes", RAD_U4, 1);
-            rad_enc_add_table(&e, "table", RAD_I8, 1, 16);
-            plane("scale", RAD_F16, 32);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            plane("codes", RAD_U4, 1);
-            rad_enc_add_table(&e, "table", RAD_I8, 1, 16);
-            plane("scale", RAD_I6, 32);
-            plane("scale.1", RAD_F16, 256);
-            break;
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S: {
-            const int n = t == GGML_TYPE_IQ2_XXS ? 256 : t == GGML_TYPE_IQ2_XS ? 512 : 1024;
-            plane("codes", n == 256 ? RAD_U8 : n == 512 ? RAD_U9 : RAD_U10, 8);
-            rad_enc_add_table(&e, "grid", RAD_U8, n, 8);
-            plane("signs", RAD_U1, 1);
-            plane("scale", RAD_U5, t == GGML_TYPE_IQ2_XXS ? 32 : 16);
-            plane("scale.1", RAD_F16, 256);
-            rad_enc_add_plane(&e, "scale.2", RAD_F32, 0, 0);
-            break;
-        }
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S:
-            plane("codes", t == GGML_TYPE_IQ3_XXS ? RAD_U8 : RAD_U9, 4);
-            rad_enc_add_table(&e, "grid", RAD_U8, t == GGML_TYPE_IQ3_XXS ? 256 : 512, 4);
-            plane("signs", RAD_U1, 1);
-            plane("scale", RAD_U5, 32);
-            plane("scale.1", RAD_F16, 256);
-            if (t == GGML_TYPE_IQ3_XXS) rad_enc_add_plane(&e, "scale.2", RAD_F32, 0, 0);
-            break;
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-            plane("codes", RAD_U11, 8);
-            rad_enc_add_table(&e, "grid", RAD_I8, NGRID_IQ1S, 8);
-            plane("scale", RAD_U4, t == GGML_TYPE_IQ1_S ? 32 : 16);
-            plane("scale.1", RAD_F16, 256);
-            plane("zero", RAD_BF16, t == GGML_TYPE_IQ1_S ? 32 : 8);
-            break;
-    }
-    return e;
-}
-
-/* Grid row k of an I type's codebook: the bytes llama.cpp's dequantiser reads at
- * (const uint8_t *)(grid + k), lowest first. */
-template <class W>
-void fill_grid(uint8_t* out, const W* grid, int n) {
-    for (int k = 0; k < n; ++k)
-        for (int j = 0; j < (int)sizeof(W); ++j)
-            out[k * (int)sizeof(W) + j] = (uint8_t)(grid[k] >> (8 * j));
-}
-
-/* The planes all rows share (a codebook, IQ4's levels, IQ2/IQ3's 1/8 or 1/4). Every call writes
- * them in full, because rad-convert decodes each call's rows as soon as they are written. */
-void write_shared(ggml_type t, const RadEncoding& e, void* const* planes) {
-    for (int i = 0; i < e.n_planes; ++i) {
-        const RadEncPlane& p = e.plane[i];
-        uint8_t* out = (uint8_t*)planes[i];
-        if (!std::strcmp(p.role, "table")) {
-            std::memcpy(out, kvalues_iq4nl, 16);
-        } else if (!std::strcmp(p.role, "grid")) {
-            switch (t) {
-                case GGML_TYPE_IQ2_XXS: fill_grid(out, iq2xxs_grid, 256); break;
-                case GGML_TYPE_IQ2_XS:  fill_grid(out, iq2xs_grid, 512); break;
-                case GGML_TYPE_IQ2_S:   fill_grid(out, iq2s_grid, 1024); break;
-                case GGML_TYPE_IQ3_XXS: fill_grid(out, iq3xxs_grid, 256); break;
-                case GGML_TYPE_IQ3_S:   fill_grid(out, iq3s_grid, 512); break;
-                default:                fill_grid(out, iq1s_grid, NGRID_IQ1S); break;
-            }
-        } else if (!std::strcmp(p.role, "scale.2")) {
-            const float k = t == GGML_TYPE_IQ3_XXS ? 0.25f : 0.125f;
-            uint32_t u;
-            std::memcpy(&u, &k, 4);
-            for (int j = 0; j < 4; ++j) out[j] = (uint8_t)(u >> (8 * j));
-        }
-    }
-}
 
 /* ================================================================== the quantiser */
 
@@ -712,6 +499,21 @@ int ggml_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 /* Rows are independent in every type: a block never spans rows, and the imatrix is per column. */
 int64_t ggml_row_block(const RadParam*, int, const RadQuantWeight*) { return 1; }
 
+/* Unpack a band of GGUF blocks the card wrote into the planes the host loop writes. */
+static void unpack_gpu_blocks(const Kind* k, const RadEncoding& e, const int64_t* row_bytes,
+                              const bool* per_row, const uint8_t* blocks, int64_t rsz,
+                              int64_t rows, int64_t C, void* const* planes) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* row[RAD_ENC_MAX_PLANES] = {};
+        for (int i = 0; i < e.n_planes; ++i)
+            if (per_row[i]) row[i] = (uint8_t*)planes[i] + r * row_bytes[i];
+        plane_kind((uint32_t)k->type)->unpack(blocks + r * rsz, C / k->block, row);
+    }
+}
+
 int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src, int64_t row0,
                   int64_t rows, void* const* planes) {
     const Kind* k = nullptr;
@@ -743,6 +545,30 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
 
     const size_t rsz = ggml_row_size(k->type, C);
     const float* imp = w->importance;
+#if defined(LQ_CARD)
+    /* The card path is for the two GGML I types whose search is expensive and whose layouts this
+     * build has a tested kernel for. Small weights stay on the host: rad-convert already gives
+     * large weights a worker per card, and this keeps the many small-weight threads off the quiet
+     * cards. A card failure other than an unsupported shape is loud, so a broken kernel cannot
+     * silently become a different conversion. */
+    const bool gpu_rule = rad_param_geti(o, n_o, "gpu", 1) != 0;
+    const int64_t gpu_min = rad_param_geti(o, n_o, "gpu_min_bytes", (int64_t)32 << 20);
+    const bool gpu_big = w->rows * C * 4 >= gpu_min;
+    if (gpu_rule && gpu_big && (k->type == GGML_TYPE_IQ2_XXS || k->type == GGML_TYPE_IQ3_XXS) &&
+        ggml::gpu_available()) {
+        std::vector<uint8_t> gblocks((size_t)rows * rsz);
+        std::string why;
+        const int gs = ggml::quantize_gpu(k->type, src, gblocks.data(), rows, C, imp, &why);
+        if (gs == RAD_OK) {
+            unpack_gpu_blocks(k, e, row_bytes, per_row, gblocks.data(), (int64_t)rsz, rows, C,
+                              planes);
+            return RAD_OK;
+        }
+        if (gs != RAD_E_UNSUPPORTED)
+            return refuse(w, why.empty() ? "the GGML card path failed" : why.c_str());
+        /* The card has no path for this shape or has no room: fall back to the host oracle. */
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -756,7 +582,7 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
             uint8_t* row[RAD_ENC_MAX_PLANES] = {};
             for (int i = 0; i < e.n_planes; ++i)
                 if (per_row[i]) row[i] = (uint8_t*)planes[i] + r * row_bytes[i];
-            k->unpack(blocks.data(), nb, row);
+            plane_kind((uint32_t)k->type)->unpack(blocks.data(), nb, row);
         }
     }
     return RAD_OK;
@@ -767,6 +593,12 @@ const RadQuantOption kOptions[] = {
       "the llama.cpp type, any case: q4_0 q4_1 q5_0 q5_1 q8_0 q2_K q3_K q4_K q5_K q6_K iq4_nl "
       "iq4_xs iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq1_s iq1_m. iq2_xxs, iq2_xs and iq1_s need an "
       "imatrix" },
+    { "gpu", RAD_P_INT, "1",
+      "0: keep this rule on the host even when --gpus names cards; 1: let large IQ2_XXS/IQ3_XXS "
+      "weights use one card. The host path remains the fallback for small or unsupported weights" },
+    { "gpu_min_bytes", RAD_P_INT, "33554432",
+      "with gpu 1, the whole weight's f32 bytes from which it uses a card: the many small weights "
+      "stay on the host threads, the cards take the large ones. The same bytes either way" },
 };
 
 }  /* namespace */

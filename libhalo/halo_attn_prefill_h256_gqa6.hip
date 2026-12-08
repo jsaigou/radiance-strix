@@ -1,8 +1,3 @@
-/* NOTICE OF CHANGE (Apache-2.0 section 4(b)): this file was modified in the UNOFFICIAL fork
- * github.com/jsaigou/radiance, not by the original authors. The original project is
- * https://codeberg.org/StillDeadcode/radiance . The change is in halo_attn_prefill_merge(): the
- * split-KV merge no longer touches token rows outside the launch's own sequence range (see
- * UNOFFICIAL-FORK.md and fork-notes/05-*). */
 /* Derived from libr4d/r4d_attn_prefill_h256_gqa6.hip by the libhalo rename transform
  * (2026-10-26), then ported to gfx1151; see libhalo/README.md and libhalo/halo_dt16.h. */
 // Halo prefill. Transposed core: S^T = K.Q^T, one lane owns one query row, ROWS = 16*NWARPS,
@@ -923,11 +918,11 @@ static inline int64_t halo_prefill_scratch(const RadArgs* a, long long row = 0) 
 // leaves it.
 //
 // A ragged launch owns only the token rows [cu_q[0], cu_q[num_seqs]): a mixed step issues its
-// prefill half with cu_seqlens + D, so the first D rows (the decode half, already attended by the
-// previous launch) are outside every sequence. The kernel wrote no partials for them, so their
-// (m, l) pairs are whatever the shared scratch held, and merging them overwrote the decode rows'
-// attention output with stale data (silent corruption of a decoding sequence's token whenever a
-// split prefill chunk shared its step). Rows outside the range are left alone.
+// prefill half with cu_seqlens past the decode sequences, so the decode half's rows are inside the
+// launch's extent but outside every sequence. The kernel wrote no partials for them (its qoff starts
+// at cu_q[0]), and the scratch is shared with the decode launch that just ran, so their (m, l) pairs
+// are the decode launch's stale partials; merging them overwrote the decode rows' attention output
+// with those bytes read as f32 partials. Rows outside the range are left alone.
 template <int HEAD_DIM>
 __global__ __launch_bounds__(256)
 void halo_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restrict__ out,

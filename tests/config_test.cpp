@@ -123,7 +123,7 @@ TEST(allow_host_repeats_and_refuses_the_empty_name) {
     CHECK_EQ(parse_fresh({ "--allow-host", "" }), RAD_E_INVAL);
     Config c;
     CHECK_EQ(parse({ "--allow-host", "box", "--allow-host", "box.example" }, &c), 0);
-    CHECK(c.allow_hosts.size() == 2);
+    REQUIRE(c.allow_hosts.size() == 2);
     CHECK(c.allow_hosts[0] == "box" && c.allow_hosts[1] == "box.example");
 }
 
@@ -139,7 +139,7 @@ TEST(trusted_proxy_repeats_and_refuses_anything_but_a_cidr) {
     CHECK_EQ(parse_fresh({ "--trusted-proxy", "[::1]/128" }), RAD_E_INVAL);        /* URL form, not CIDR */
     Config c;
     CHECK_EQ(parse({ "--trusted-proxy", "127.0.0.0/8", "--trusted-proxy", "::1/128" }, &c), 0);
-    CHECK(c.trusted_proxies.size() == 2);
+    REQUIRE(c.trusted_proxies.size() == 2);
     CHECK(c.trusted_proxies[0] == "127.0.0.0/8" && c.trusted_proxies[1] == "::1/128");
 }
 
@@ -411,12 +411,14 @@ TEST(the_boolean_flags_are_off_until_they_are_given) {
     CHECK(!d.proceed_incompatible);
     CHECK(!d.profile_ops);
     CHECK(!d.live_view);
+    CHECK(!d.checkpoint_draft_window);
 
     Config c;
     CHECK_EQ(parse({ "--deterministic", "--no-prefix-cache", "--debug-placement",
-                     "--debug-accept-reference-kernels", "--profile-ops", "--live",
+                     "--checkpoint-draft-window", "--debug-accept-reference-kernels", "--profile-ops", "--live",
                      "--proceed-with-incompatible-configuration" }, &c), RAD_OK);
     CHECK(c.deterministic);
+    CHECK(c.checkpoint_draft_window);
     CHECK(!c.prefix_cache);
     CHECK(c.debug_placement);
     CHECK(c.accept_reference_kernels);
@@ -569,6 +571,43 @@ TEST(mixed_step_target_is_an_opt_in_soft_millisecond_target) {
     CHECK_EQ(parse({ "--mixed-step-target-ms", "-1" }, &c), RAD_E_INVAL);
 }
 
+/* --long-prefill-token-threshold is a token count; 0 (off) is the default. */
+TEST(long_prefill_token_threshold_takes_a_token_count) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.long_prefill_token_threshold, 0);
+    Config c;
+    CHECK_EQ(parse({ "--long-prefill-token-threshold", "1024" }, &c), RAD_OK);
+    CHECK_EQ(c.long_prefill_token_threshold, 1024);
+    CHECK_EQ(parse({ "--long-prefill-token-threshold", "-1" }, &c), RAD_E_INVAL);
+}
+
+/* The draft-window extensions and the DSpark walk are off by default; the probe interval, its
+ * back-off and the hybrid's match are bounded counts. */
+TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
+    Config d;
+    REQUIRE_EQ(parse({}, &d), RAD_OK);
+    CHECK(!d.draft_depth0);
+    CHECK(!d.draft_hybrid);
+    CHECK(!d.dspark_walk);
+    CHECK_EQ(d.draft_probe, 16);
+    CHECK_EQ(d.draft_probe_backoff, 0);
+    CHECK_EQ(d.draft_hybrid_match, 8);
+    Config c;
+    CHECK_EQ(parse({ "--draft-depth0", "on", "--draft-probe", "4096", "--draft-probe-backoff", "8",
+                     "--draft-hybrid", "on", "--draft-hybrid-match", "256", "--dspark-walk", "on" },
+                   &c), RAD_OK);
+    CHECK(c.draft_depth0 && c.draft_hybrid && c.dspark_walk);
+    CHECK_EQ(c.draft_probe, 4096);
+    CHECK_EQ(c.draft_probe_backoff, 8);
+    CHECK_EQ(c.draft_hybrid_match, 256);
+    Config e;
+    CHECK_EQ(parse({ "--draft-probe", "1" }, &e), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-probe-backoff", "9" }, &e), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-hybrid-match", "0" }, &e), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--draft-depth0", "1" }, &e), RAD_E_INVAL);
+}
+
 /* ================================================================== the table, the parser and the help agree
  *
  * One table (g_flags) drives the help text and the startup report, and a separate chain of ifs
@@ -612,6 +651,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
         { "--mixed-step-target-ms", { "150" } },
+        { "--long-prefill-token-threshold", { "1024" } },
         { "--prefill-room-gate", { "off" } },
         { "--preempt-wait-ms", { "5000" } },
         { "--max-num-seqs", { "4" } },
@@ -620,6 +660,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-cache-dtype", { "i8" } },
         { "--state-cache-dtype", { "f16" } },
         { "--kv-resident", { "65536" } },
+        { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
@@ -636,6 +677,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
+        { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
+        { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
+        { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
+        { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
@@ -654,6 +699,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
@@ -680,6 +726,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--max-source-pixels", { "1000000" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
+        { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
@@ -893,6 +940,53 @@ TEST(the_control_vector_variant_needs_a_vector_and_a_plain_name_of_its_own) {
               "--control-vector-variant", "uncensored" });
 }
 
+/* Slots are off unless asked for. Asked for, they turn the feature on with the default off,
+ * need no --control-vector beside them, and contradict an explicit `disabled`. */
+TEST(control_vector_slots_imply_off_and_refuse_disabled) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_slots, 0);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "4" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_slots, 4);
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-slots", "64" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "2", "--control-vector-variant", "v" }, &c),
+                 RAD_OK);
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-slots", "0" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector, std::string("disabled"));
+    }
+    for (const char* bad : { "-1", "65", "four", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--control-vector-slots", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-slots"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-slots", "4" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-slots"));
+    }
+}
+
 TEST(the_wire_mode_is_one_of_two_names) {
     Config c;
     CHECK_EQ(parse({ "--tp-wire", "exact" }, &c), RAD_OK);
@@ -963,15 +1057,27 @@ TEST(the_state_cache_dtype_is_f32_or_f16) {
     CHECK_EQ(parse({ "--state-cache-dtype" }, &c), RAD_E_INVAL);
 }
 
-TEST(the_kv_cache_dtype_is_one_of_three_names) {
+TEST(the_kv_cache_dtype_is_one_of_five_names) {
     Config c;
     CHECK_EQ(parse({ "--kv-cache-dtype", "bf16" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "fp8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("fp8"));
+    /* The rotated int4 cache parses everywhere; a plugin that does not serve it refuses it at
+     * declare (arch/common/rad_arch.h, rad_kv_cache_dtype; tests/arch_test.cpp). */
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+    for (const char* bad : { "i4", "i6", "i5r" }) {
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+    }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
-    /* Three values only: an "auto" resolving to bf16 would be a second name for the default, and
+    /* Five values only: an "auto" resolving to bf16 would be a second name for the default, and
      * each value should be unambiguous in a log. The packed caches are refused by name, with the
      * cache that serves in their place. */
     CHECK_EQ(parse({ "--kv-cache-dtype", "auto" }, &c), RAD_E_INVAL);
@@ -1003,6 +1109,21 @@ TEST(kv_resident_is_the_whole_switch_and_its_ring_is_whole_tokens) {
     CHECK_EQ(parse({ "--kv-resident", "0" }, &c), RAD_OK);
     CHECK_EQ(c.kv_resident, 0ll);
     CHECK_EQ(parse({ "--kv-resident", "-1" }, &c), RAD_E_INVAL);
+}
+
+/* --kv-host-tokens is whole tokens, 0 (every sequence at full length) by default; what it may be
+ * against --max-model-len is decided at startup, with the group in hand (kvstream_configure). */
+TEST(kv_host_tokens_is_whole_tokens_and_off_by_default) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.kv_host_tokens, 0ll);
+    Config c;
+    CHECK_EQ(parse({ "--kv-resident", "65536", "--kv-host-tokens", "1200000" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 1200000ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "0" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_host_tokens, 0ll);
+    CHECK_EQ(parse({ "--kv-host-tokens", "-1" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-host-tokens", "lots" }, &c), RAD_E_INVAL);
 }
 
 /* The embedding takes ram (default) or vram; the n-gram table takes auto (default), vram, ram or
@@ -1531,7 +1652,7 @@ TEST(the_template_variables_merge_key_by_key_and_later_wins) {
     Config c;
     CHECK_EQ(parse({ "--chat-template-kwargs", R"({"enable_thinking": false, "custom": "a"})",
                      "--chat-template-kwargs", R"({"custom": "b", "n": 3})" }, &c), RAD_OK);
-    CHECK_EQ(c.chat_template_kwargs.size(), 3u);
+    REQUIRE_EQ(c.chat_template_kwargs.size(), 3u);
     CHECK_EQ(c.chat_template_kwargs["enable_thinking"], std::string("false"));
     CHECK_EQ(c.chat_template_kwargs["custom"], std::string("\"b\""));   /* JSON text, quoted */
     CHECK_EQ(c.chat_template_kwargs["n"], std::string("3"));
@@ -1718,7 +1839,7 @@ TEST(gpu_memory_mib_parses_and_excludes_headroom) {
 TEST(the_kernel_hierarchy_is_separated_by_commas_or_colons_and_ordered) {
     Config c;
     CHECK_EQ(parse({ "--kernels", "libr4d.so,libref.so" }, &c), RAD_OK);
-    CHECK_EQ(c.kernel_hierarchy.size(), 2u);
+    REQUIRE_EQ(c.kernel_hierarchy.size(), 2u);
     CHECK_EQ(c.kernel_hierarchy[0], std::string("libr4d.so"));   /* first wins, so order matters */
     CHECK_EQ(c.kernel_hierarchy[1], std::string("libref.so"));
 
@@ -1726,7 +1847,7 @@ TEST(the_kernel_hierarchy_is_separated_by_commas_or_colons_and_ordered) {
      * nothing and would warn on every start. */
     Config t;
     CHECK_EQ(parse({ "--kernels", ",a,,b," }, &t), RAD_OK);
-    CHECK_EQ(t.kernel_hierarchy.size(), 2u);
+    REQUIRE_EQ(t.kernel_hierarchy.size(), 2u);
     CHECK_EQ(t.kernel_hierarchy[0], std::string("a"));
     CHECK_EQ(t.kernel_hierarchy[1], std::string("b"));
 
@@ -1767,14 +1888,14 @@ TEST(the_environment_supplies_what_the_line_left_unsaid) {
     Config c;
     CHECK_EQ(parse({}, &c), RAD_OK);
     CHECK_EQ(c.radiance_home, std::string("/env/home"));
-    CHECK_EQ(c.kernel_hierarchy.size(), 2u);
+    REQUIRE_EQ(c.kernel_hierarchy.size(), 2u);
     CHECK_EQ(c.kernel_hierarchy[0], std::string("env_a"));
 
     /* The command line wins over the environment. */
     Config f;
     CHECK_EQ(parse({ "--radiance-home", "/flag/home", "--kernels", "flag_only" }, &f), RAD_OK);
     CHECK_EQ(f.radiance_home, std::string("/flag/home"));
-    CHECK_EQ(f.kernel_hierarchy.size(), 1u);
+    REQUIRE_EQ(f.kernel_hierarchy.size(), 1u);
     CHECK_EQ(f.kernel_hierarchy[0], std::string("flag_only"));
 
     /* An empty variable is treated as unset, not as an empty hierarchy. */
@@ -1882,6 +2003,24 @@ TEST(the_suffix_selector_parses_beside_adaptive_depth_and_traversal) {
     CHECK(!c.draft_verify_block);
     CHECK_EQ(c.n_spec, 5);
     CHECK_EQ(c.draft_suffix_max, 7);
+}
+
+TEST(cross_flag_contradictions_for_cvec_lora_calib_and_empty_api_key_env) {
+    /* Control vector variant colliding with a LoRA adapter name is refused. */
+    CHECK_EQ(parse_fresh({ "--control-vector-variant", "a", "--lora", "a=/x" }), RAD_E_INVAL);
+
+    /* Calibration flag contradictions. */
+    CHECK_EQ(parse_fresh({ "--calib-corpus", "/c" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-dir", "/d" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-layers", "0:4" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--calib-corpus", "/c", "--calib-dir", "/d", "--kld-ref", "/r" }),
+             RAD_E_INVAL);
+
+    /* --api-key-env pointing to an empty environment variable is refused. */
+    setenv("RAD_TEST_EMPTY_API_KEY", "", 1);
+    Config c;
+    CHECK_EQ(parse({ "--api-key-env", "RAD_TEST_EMPTY_API_KEY" }, &c), RAD_E_INVAL);
+    unsetenv("RAD_TEST_EMPTY_API_KEY");
 }
 
 RAD_TEST_MAIN()

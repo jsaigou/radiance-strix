@@ -92,7 +92,7 @@
 #include <arch/rad_block_attn_gated_fp8.h>
 #include <arch/rad_block_gdn_fp8.h>
 #include <arch/rad_block_hc.h>
-#include <arch/rad_block_moe_fp8.h>
+#include <arch/rad_block_moe_q.h>
 #include <arch/rad_block_mtp_hc.h>
 #include <arch/rad_block_ple.h>
 #include <arch/rad_calib_full.h>

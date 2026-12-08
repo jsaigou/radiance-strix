@@ -208,7 +208,7 @@ fit model, levers and lead runbook are in `fork-notes/flashnext-ud-fit-runbook.m
 
 ### For the lead: the one arch change this lane needs
 
-`arch/common/rad_block_moe_fp8.h` must declare `w3nl64a8h` (the existing libhalo kernel, W4=5):
+`arch/common/rad_block_moe_q.h` must declare `w3nl64a8h` (the existing libhalo kernel, W4=5):
 
 - `format_of`: add the case with `e.plane[0].dtype == RAD_U3`, a `table` plane of
   `f32{1x8}` (`w3nl`), `scale` `fp8_e4m3[1x64]`, `scale.1` f32 `[*x*]`, `transform=fwht128`;

@@ -15,6 +15,7 @@
 #include "util/json.h"
 
 #include <cmath>
+#include <algorithm>
 #include <fstream>
 #include <string>
 
@@ -169,6 +170,34 @@ TEST(pack_song_guide_sits_on_the_videos_clock) {
     CHECK_EQ(p.pos[(size_t)a0], (float)(text_len + 1.0 + 5.0));
 }
 
+TEST(pack_frame_zero_guide_with_character_photo) {
+    const Ref2VAGeom canvas{ 37, 26, 48, 207 };  /* 124 frames at 768 x 416 */
+    const int64_t video_rows = 37 * 13 * 24;
+    constexpr int text_rows = 512;
+    constexpr int photo_rows = 64;
+    Ref2VAPack pack;
+    REQUIRE_EQ(ref2va_build(text_rows, canvas, { { 0, 37, 0 } },
+                             { { kR2VRefImage, 16, 16, 1, 0 } }, &pack), 0);
+    REQUIRE_EQ(pack.segs.size(), 5u);
+    CHECK_EQ(pack.rows, text_rows + 2 * video_rows + photo_rows + 414);
+    const Ref2VASeg& guide = pack.segs[1];
+    const Ref2VASeg& photo = pack.segs[2];
+    const Ref2VASeg& output = pack.segs.back();
+    CHECK_EQ(guide.kind, kR2VCond);
+    CHECK_EQ(guide.update, 0);
+    CHECK_EQ(guide.end - guide.start, video_rows);
+    CHECK_EQ(photo.kind, kR2VRefImg);
+    CHECK_EQ(photo.end - photo.start, photo_rows);
+    CHECK_EQ(output.kind, kR2VVideo);
+    CHECK_EQ(output.update, 1);
+    CHECK_EQ(output.end - output.start, video_rows);
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto start = pack.pos.begin() + axis * pack.rows;
+        CHECK(std::equal(start + guide.start, start + guide.end, start + output.start));
+    }
+    CHECK(pack.pos[photo.start] < pack.pos[guide.start]);
+}
+
 TEST(pack_rejects_negative_dims) {
     Ref2VAPack p;
     Ref2VAGeom g{ 2, 4, 4, 1 };
@@ -185,7 +214,7 @@ TEST(pack_plain_matches_the_three_segment_order) {
     Ref2VAPack p;
     Ref2VAGeom g{ 3, 8, 10, 4 };
     CHECK_EQ(ref2va_build(5, g, {}, {}, &p), 0);
-    CHECK_EQ(p.segs.size(), 3u);
+    REQUIRE_EQ(p.segs.size(), 3u);
     CHECK_EQ(p.segs[0].kind, kR2VText);
     CHECK_EQ(p.segs[1].kind, kR2VAudio);
     CHECK_EQ(p.segs[2].kind, kR2VVideo);
@@ -261,7 +290,7 @@ TEST(pack_mod_groups_images_collapse_to_four) {
     /* Cells: text and the video target read the video schedule (r0 = 0), the photos the
      * video-pinned block (2S), the soundtrack the audio schedule (S). */
     CHECK(grp.r0 == std::vector<int64_t>({ 0, 2 * S, S, 0 }));
-    CHECK_EQ(grp.bound.size(), 5u);
+    REQUIRE_EQ(grp.bound.size(), 5u);
     CHECK_EQ(grp.bound.front(), 0);
     CHECK_EQ(grp.bound.back(), p.rows);
     /* The photo group spans the whole run of reference rows, from the prompt's end to the
@@ -298,7 +327,7 @@ TEST(pack_mod_groups_invariants_over_the_goldens) {
         ref2va_mod_groups(p, 1, {}, &a);
         ref2va_mod_groups(p, 64, {}, &b);
         CHECK(a.bound == b.bound);
-        CHECK(!a.bound.empty());
+        REQUIRE(!a.bound.empty());
         CHECK_EQ(a.bound.front(), 0);
         CHECK_EQ(a.bound.back(), p.rows);
         for (size_t i = 0; i + 1 < a.bound.size(); ++i)
