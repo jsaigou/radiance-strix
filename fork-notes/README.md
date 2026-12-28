@@ -20,6 +20,9 @@ build runbook). The kernel and container work is summarised in [`../docs/FORK-KE
 `07-upstream-2x-review.md` records the review of upstream 2.0/2.1: why this fork stays on the 1.17.0 base, the compatibility policy for stock `.rad` files,
 the twelve fixes taken with `cherry-pick -x`, and what each taught us.
 
+`09-qwen4-mtp-update-and-layer-looping.md` records that the 2026-12-07 Qwen4 MTP weights are already in use, why layer looping (looped-transformer
+adapters) was **not adopted** for Qwen4-35B-A3B, and what would make us **revisit** it.
+
 Unrelated observation: with the FP8 KV cache, speculative decoding at temperature 0 is not bit-identical to non-speculative decoding
 (synonym-level divergence after a few hundred characters). `GUIDE.md` says greedy text matches; this may just be summation order across
 different split counts.
