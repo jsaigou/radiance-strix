@@ -370,8 +370,16 @@ HttpResponse Server::handle_props(const HttpRequest& req) {
     o["chat_template"]      = (deps_.chat && (!opt_.api_key.empty() || local_operator(req)))
                                   ? deps_.chat->source()
                                   : std::string();
-    o["chat_template_caps"] = json::parse(deps_.chat ? deps_.chat->caps() : std::string("{}"),
-                                          nullptr, false);
+    {
+        json caps = json::parse(deps_.chat ? deps_.chat->caps() : std::string("{}"),
+                                nullptr, false);
+        /* llama-server's chat_template_caps reports whether the build honours reasoning_effort
+         * directly; a0 reads this flag to pass per-request levels and per-config defaults. A
+         * template whose probe found levels publishes the flag; one that takes any word or none
+         * keeps it off (the effort set is published beside it in /v1/models). */
+        if (!lim_.reasoning_efforts.empty()) caps["supports_reasoning_effort"] = true;
+        o["chat_template_caps"] = std::move(caps);
+    }
     std::string bos, eos;
     if (deps_.tok) {
         const ITokenizer::VocabInfo v = deps_.tok->vocab_info();
