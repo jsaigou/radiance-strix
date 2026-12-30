@@ -758,9 +758,14 @@ void halo_attn_prefill_kernel(const HaloArgs a)
             float smax = sc[0];
             #pragma unroll
             for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
-            if (wave_any(smax > m_ref + PGROW)) {
-                const float rmax  = fmaxf(smax, swap16(smax));
-                const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+            /* Both half-waves hold the same query and different keys. The branch must be
+             * wave-uniform, but each query may change scale only on its own growth threshold;
+             * otherwise other live query rows change its rounding when the chunk length changes
+             * (libr4d's prefills clamp the same way). */
+            const float rmax = fmaxf(smax, swap16(smax));
+            const bool row_grow = live && rmax > m_ref + PGROW;
+            if (wave_any(row_grow)) {
+                const float mnew  = row_grow ? fmaxf(fmaxf(m_ref, rmax), -3.0e38f) : m_ref;
                 const float alpha = ex2(m_ref - mnew);
                 #pragma unroll
                 for (int dt = 0; dt < NKS; ++dt)
@@ -863,6 +868,10 @@ void halo_attn_prefill_kernel(const HaloArgs a)
 // partial buffer is the row's scratch, sized by its hook; without it (or with too little) the
 // launch runs unsplit, the kernel as before.
 
+// The split count this unit's last prefill launch used (the geometry's test hook reads it). Each
+// translation unit has its own copy, so a geometry's hooks report its own launches.
+static int g_halo_prefill_last_splits = 1;
+
 // The count a launch of these args takes, before the scratch check.
 template <int BQ, int TILE>
 static inline int halo_prefill_splits_for(const HaloArgs& a) {
@@ -873,13 +882,28 @@ static inline int halo_prefill_splits_for(const HaloArgs& a) {
                                halo_prefill_split_bytes(halo_q_total(a), a.q_heads, a.head_dim));
 }
 
-// Picks r->splits for a launch: the law's count when the caller's scratch holds its partials,
-// else as many as fit, else 1 (unsplit, no scratch read). Call after fill_paged*.
+// The split law's answer for a direct test call (r4d_selftest's split cases): `q_len` the band
+// parameter, `total_q` the rows the launch covers, `num_seqs`, `kv_heads`, `max_ctx`.
+template <int NWARPS, int TILE, int HEAD_DIM, int GQA>
+static inline int halo_prefill_splits_hook(int q_len, int total_q, int num_seqs, int kv_heads,
+                                           int max_ctx) {
+    constexpr int BQ = (NWARPS * 16) / GQA;
+    const int qtiles = (q_len + BQ - 1) / BQ;
+    const int units  = qtiles * std::max(1, kv_heads) * std::max(1, num_seqs);
+    const int tiles  = (std::max(1, max_ctx) + TILE - 1) / TILE;
+    return halo_prefill_splits(units, tiles,
+                               halo_prefill_split_bytes((long long)total_q, kv_heads * GQA, HEAD_DIM));
+}
+
+// Picks r->splits for a launch: a forced `splits` parameter (the test's direct calls) when set,
+// else the law's count, when the caller's scratch holds its partials; else as many as fit, else 1
+// (unsplit, no scratch read). Call after fill_paged*.
 template <int NWARPS, int TILE, int HEAD_DIM, int GQA>
 static inline void halo_prefill_split_setup(const RadArgs* ra, HaloArgs* r) {
     constexpr int BQ = (NWARPS * 16) / GQA;
     r->splits = 1;
-    const int s = halo_prefill_splits_for<BQ, TILE>(*r);
+    const int forced = split_of(ra);
+    const int s = forced > 0 ? std::min(forced, 64) : halo_prefill_splits_for<BQ, TILE>(*r);
     if (s <= 1 || !ra->scratch || ra->scratch_bytes <= 0) return;
     const long long per = halo_prefill_split_bytes(halo_q_total(*r), r->q_heads, HEAD_DIM);
     const long long fit = per > 0 ? ra->scratch_bytes / per : 0;
@@ -899,24 +923,32 @@ static inline int64_t halo_prefill_scratch(const RadArgs* a, long long row = 0) 
     const long long band     = halo_geti_or(a, "q_len", 0);
     if (n_head > 0 && max_seqs > 0 && max_ctx > 0 && band > 0) {
         const long long gqa = halo_geti_or(a, "gqa", GQA);
-        const long long kvh = gqa > 0 ? n_head / gqa : n_head;
+        const long long kvh = std::max(1LL, gqa > 0 ? n_head / gqa : n_head);
         const int tiles = (int)((max_ctx + TILE - 1) / TILE);
+        const int64_t per_row = (int64_t)n_head * (HEAD_DIM + 2) * 4;
         int64_t worst = 0;
+        /* The band's worst over every sequence count up to max_seqs and every total row count up
+         * to the band: ragged (q_len the band bound) and uniform (q_len = rows / n), as the arch
+         * can issue both. The law is not monotone in rows, so every t is swept. */
+        auto law_at = [&](long long q_len, long long total_q, long long n) {
+            const long long units = ((q_len + BQ - 1) / BQ) * kvh * n;
+            const long long per = total_q * per_row;
+            return halo_prefill_splits((int)units, tiles, per);
+        };
         for (long long n = 1; n <= max_seqs; ++n)
-            for (long long qt = 1; (qt - 1) * BQ < band; ++qt) {
-                const long long units = qt * kvh * n;
-                if (units >= HALO_P_UNITS_MAX) break;
-                const long long q = std::min<long long>(qt * BQ, band);
-                const long long per = halo_prefill_split_bytes(n * q, n_head, HEAD_DIM);
-                const int s = halo_prefill_splits((int)units, tiles, per);
-                if (s > 1 && s * per > worst) worst = s * per;
+            for (long long t = n; t <= band; ++t) {
+                const int64_t per = t * per_row;
+                int sp = law_at(std::min<long long>(band, t), t, n);
+                if (t % n == 0) sp = std::max(sp, law_at(t / n, t, n));
+                if (sp > 1 && sp * per > worst) worst = sp * per;
             }
         return worst;
     }
     HaloArgs r;
     const int rc = fill_paged_row(a, &r, HEAD_DIM, row > 0 ? row : 2LL * HEAD_DIM);
     if (rc != RAD_OK) return 0;      // no tensors either: the launch runs unsplit
-    const int s = halo_prefill_splits_for<BQ, TILE>(r);
+    const int forced = split_of(a);
+    const int s = forced > 0 ? std::min(forced, 64) : halo_prefill_splits_for<BQ, TILE>(r);
     return s > 1 ? (int64_t)s * halo_prefill_split_bytes(halo_q_total(r), r.q_heads, HEAD_DIM) : 0;
 }
 
@@ -1042,6 +1074,7 @@ static int halo_prefill_launch_nw(const HaloArgs* a, hipStream_t s) {
     constexpr int BQ = (NWARPS * 16) / GQA;
     HaloArgs r = *a;
     if (!(r.splits > 1 && r.scratch)) r.splits = 1;
+    g_halo_prefill_last_splits = r.splits;
     dim3 grid((r.q_len + BQ - 1) / BQ, r.kv_heads, r.num_seqs * r.splits);
     hipLaunchKernelGGL((halo_attn_prefill_kernel<NWARPS, TILE, HEAD_DIM, GQA, BS, KVP, OPT, WIN>),
                        grid, dim3(NWARPS * 32), 0, s, r);

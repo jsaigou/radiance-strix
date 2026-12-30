@@ -111,6 +111,69 @@ static int g8_prefill_launch(const HaloArgs* a, hipStream_t s) {
 }
 #define G8_SPLIT(HD, a, r) halo_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, HD, G8_GQA>((a), (r))
 
+/* The split law and the last launch's segment count, for r4d_selftest's split cases (the arch's
+ * test hooks, not plugin entries). Named for the ratio and page its rows report. */
+#if HALO_ATTN_H256 && HALO_ATTN_GQA == 4 && G8_BLOCK_SIZE == 16
+extern "C" int halo_attn_prefill_h256_gqa4_bs16_splits(int q_len, int total_q, int num_seqs,
+                                                       int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h256_gqa4_bs16_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+#if HALO_ATTN_H256 && HALO_ATTN_GQA == 8 && G8_BLOCK_SIZE == 16
+extern "C" int halo_attn_prefill_h256_gqa8_bs16_splits(int q_len, int total_q, int num_seqs,
+                                                       int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h256_gqa8_bs16_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+#if HALO_ATTN_H128 && HALO_ATTN_GQA == 8 && G8_BLOCK_SIZE == 16
+extern "C" int halo_attn_prefill_h128_gqa8_bs16_splits(int q_len, int total_q, int num_seqs,
+                                                       int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 128, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h128_gqa8_bs16_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+#if HALO_ATTN_H256 && HALO_ATTN_GQA == 12
+extern "C" int halo_attn_prefill_h256_gqa12_bs4_splits(int q_len, int total_q, int num_seqs,
+                                                       int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h256_gqa12_bs4_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+#if HALO_ATTN_H256 && HALO_ATTN_GQA == 6 && G8_BLOCK_SIZE == 4
+extern "C" int halo_attn_prefill_h256_gqa6_bs4_splits(int q_len, int total_q, int num_seqs,
+                                                      int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h256_gqa6_bs4_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+#if HALO_ATTN_H128 && HALO_ATTN_GQA == 16 && G8_BLOCK_SIZE == 16
+extern "C" int halo_attn_prefill_h128_gqa16_bs16_splits(int q_len, int total_q, int num_seqs,
+                                                        int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<G8_P_NWARPS, G8_P_TILE, 128, G8_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h128_gqa16_bs16_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+#endif
+
 // ============================================================== the plugin ABI entry points
 
 /* The split-KV partials of the prefill rows (halo_prefill_scratch in the body). */

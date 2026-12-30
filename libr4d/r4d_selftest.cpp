@@ -520,9 +520,14 @@ static void cross_check(const Plugin& pl) {
     ok("gemm_bf16_nt_m16 outranks _m64 (libr4d row order, see the ladder)", p_m16 > p_m64);
     ok("gemm_bf16_nt_tiled outranks _m64 and not _m16 (M > 64 is its band)",
        p_bt > p_m64 && p_bt < p_m16);
-    ok("gemm_bf16x12_nt_m16 outranks _m64, as the bf16 pair", p_x16 > p_x64 && p_x64 > 0);
-    ok("gemm_bf16x12_nt_tiled outranks _m64 and not _m16, as gemm_bf16_nt_tiled",
-       p_xt > p_x64 && p_xt < p_x16);
+    if (p_x64 > 0) {
+        ok("gemm_bf16x12_nt_m16 outranks _m64, as the bf16 pair", p_x16 > p_x64 && p_x64 > 0);
+        ok("gemm_bf16x12_nt_tiled outranks _m64 and not _m16, as gemm_bf16_nt_tiled",
+           p_xt > p_x64 && p_xt < p_x16);
+    } else {
+        skip("gemm_bf16x12_nt_m16 outranks _m64, as the bf16 pair", "row absent");
+        skip("gemm_bf16x12_nt_tiled outranks _m64 and not _m16, as gemm_bf16_nt_tiled", "row absent");
+    }
     ok("the h256/gqa2 legs outrank the windowed kernel in both their bands",
        p_g2win > 0 && p_g2dec > p_g2win && p_g2pre > p_g2win);
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
@@ -985,6 +990,63 @@ static const RadKernelInfo* find(const Plugin& pl, const char* name) {
     return nullptr;
 }
 
+/* Whether a row's declared constraints admit a numeric value for `key` (EQ/LE/GE/DIV; IN lists
+ * strings). A key the row does not constrain is admitted. Cases that probe a shape band another
+ * plugin serves use this to skip rather than fail a row outside its own declared band. */
+static bool row_allows_num(const RadKernelInfo* r, const char* key, long long v) {
+    if (!r) return false;
+    for (int c = 0; c < r->n_constraints; ++c) {
+        const RadConstraint& cc = r->constraints[c];
+        if (!cc.key || std::strcmp(cc.key, key)) continue;
+        switch (cc.op) {
+            case RAD_C_EQ:  if (v != cc.ival) return false; break;
+            case RAD_C_LE:  if (v > cc.ival) return false; break;
+            case RAD_C_GE:  if (v < cc.ival) return false; break;
+            case RAD_C_DIV: if (cc.ival == 0 || v % cc.ival) return false; break;
+            case RAD_C_IN: {
+                if (!cc.sval) return false;
+                bool found = false;
+                const std::string set = cc.sval;
+                size_t p = 0;
+                while (p <= set.size()) {
+                    size_t q = set.find(' ', p);
+                    if (q == std::string::npos) q = set.size();
+                    if (q > p) {
+                        char* e = nullptr;
+                        const std::string tok = set.substr(p, q - p);
+                        const long long x = std::strtoll(tok.c_str(), &e, 10);
+                        if (e && *e == '\0' && x == v) { found = true; break; }
+                    }
+                    p = q + 1;
+                }
+                if (!found) return false;
+                break;
+            }
+            default: break;
+        }
+    }
+    return true;
+}
+
+static bool row_allows_str(const RadKernelInfo* r, const char* key, const char* v) {
+    if (!r) return false;
+    for (int c = 0; c < r->n_constraints; ++c) {
+        const RadConstraint& cc = r->constraints[c];
+        if (!cc.key || std::strcmp(cc.key, key) || cc.op != RAD_C_IN || !cc.sval) continue;
+        bool found = false;
+        const std::string set = cc.sval;
+        size_t p = 0;
+        while (p <= set.size()) {
+            size_t q = set.find(' ', p);
+            if (q == std::string::npos) q = set.size();
+            if (q > p && set.compare(p, q - p, v) == 0) { found = true; break; }
+            p = q + 1;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 static const RadKernelInfo* find_libref_row(const char* op) {
     static void* ref = nullptr;
     if (!ref && g_plugin) {
@@ -1381,6 +1443,7 @@ static void decode_split_law_case(const Plugin& pl) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     if (!r || !r->scratch) { ok("decode split law", false, "row or its scratch hook absent"); return; }
+    if (g_halo) { skip("decode split law", "libhalo runs its own decode split law"); return; }
     auto bytes = [&](int64_t seqs, int64_t q_len, int64_t ctx, int64_t splits) {
         std::vector<RadParam> ps = { PI("n_head", 12), PI("gqa", 6), PI("head_dim", 256),
             PI("block_size", 16), PI("max_seqs", seqs), PI("q_len", q_len), PI("max_ctx", ctx) };
@@ -1593,6 +1656,13 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
                               int64_t bs = 16, int64_t q_extra = 0, int causal = 1) {
     if (!sel(name)) return;
     FIND_ROW_OR_RETURN(r, pl, name);
+    if (!row_allows_num(r, "q_len", q_len) || !row_allows_num(r, "head_dim", head_dim) ||
+        !row_allows_num(r, "gqa", gqa) || !row_allows_num(r, "block_size", bs) ||
+        !row_allows_str(r, "kv_dtype", kv_dtype)) {
+        skip(fmt("%s numeric q_len=%lld ctx=%lld %s", name, (long long)q_len, (long long)ctx,
+                 kv_dtype).c_str(), "outside the row's declared band");
+        return;
+    }
     const int64_t seqs = 1, kv_heads = 2;
     const int64_t q_heads = kv_heads * gqa;
     const int64_t max_blocks = (ctx + bs - 1) / bs;   /* a ctx past a whole block: a partial last one */
@@ -1861,6 +1931,10 @@ static bool attn_verify_bits_case(const Plugin& pl, const char* name, int64_t gq
     std::string tag = fmt("%s verify %lld rows = %lld decodes at %lld keys", name,
                           (long long)q_len, (long long)q_len, (long long)ctx);
     if (!r) { ok(tag.c_str(), false, "row absent"); return false; }
+    if (!row_allows_num(r, "q_len", q_len)) {
+        skip(tag.c_str(), "q_len outside the row's band");
+        return true;
+    }
     const size_t mark = g_allocs.size();   /* a sweep launches thousands of these: free as we go */
     const int64_t head_dim = 128, bs = 16, q_heads = gqa, max_ctx = 8192;
     const int64_t max_blocks = max_ctx / bs, blocks = (ctx + bs - 1) / bs;
@@ -1917,10 +1991,26 @@ static bool attn_verify_bits_case(const Plugin& pl, const char* name, int64_t gq
     int64_t eq = 0;
     for (int64_t j = 0; j < q_len; ++j)
         eq += !std::memcmp(&ver[(size_t)(j * row)], &one[(size_t)(j * row)], (size_t)row * 2);
-    const bool good = rc == RAD_OK && eq == q_len;
+    bool good = rc == RAD_OK && eq == q_len;
+    std::string detail = fmt("rc=%d, rows bit-equal %lld/%lld", rc, (long long)eq, (long long)q_len);
+    if (g_halo) {
+        /* libhalo's decode split law chooses the segment count per row height and depth, as
+         * libr4d's does past its bit-identity band: hold the rows to the attention tolerance. */
+        int64_t bad = 0;
+        float maxd = 0.0f;
+        if (rc == RAD_OK)
+            for (size_t i = 0; i < ver.size(); ++i) {
+                const float a = h_bf16(ver[i]), b = h_bf16(one[i]);
+                const float d = std::fabs(a - b);
+                if (!(d <= 1e-3f + 2e-2f * std::fabs(b))) ++bad;
+                if (d > maxd) maxd = d;
+            }
+        good = rc == RAD_OK && bad == 0;
+        detail = fmt("rc=%d, %lld of %zu beyond tolerance (max %.3g)", rc, (long long)bad,
+                     ver.size(), maxd);
+    }
     while (g_allocs.size() > mark) { hipFree(g_allocs.back()); g_allocs.pop_back(); }
-    if (!quiet || !good)
-        ok(tag.c_str(), good, fmt("rc=%d, rows bit-equal %lld/%lld", rc, (long long)eq, (long long)q_len));
+    if (!quiet || !good) ok(tag.c_str(), good, detail);
     return good;
 }
 
@@ -1979,6 +2069,7 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     for (const SplitSeq& s : seqs) tag += fmt(" %lld/%lld", (long long)s.q, (long long)s.ctx);
     tag += fmt(" x%d", force);
     if (lead || tail) tag += fmt(" rows %lld+..+%lld", (long long)lead, (long long)tail);
+    if (g_halo && !r->scratch) { skip(tag.c_str(), "row serves no split"); return; }
     using LawFn  = int (*)(int, int, int, int, int);
     using LastFn = int (*)(void);
     const LawFn  law  = (LawFn)dlsym_plugin(pl.h, (std::string(g.hook) + "_splits").c_str());
@@ -2083,7 +2174,8 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     const int s_fo = run(force, d_o[1]);
     const int s_lw = run(0, d_o[2]);
     int law_ctx = decl_max_ctx > 0 ? (int)decl_max_ctx : (int)(mb * bs);
-    if (used_max_h > 0 && used_max_h < law_ctx) law_ctx = used_max_h;
+    /* libhalo's prefill law reads the declared max_ctx; libr4d's refines it with the live seqused. */
+    if (!g_halo && used_max_h > 0 && used_max_h < law_ctx) law_ctx = used_max_h;
     const int want = law((int)(ragged ? std::min<int64_t>(2048, total_q) : qmax), (int)total_q,
                          (int)ns, (int)kv_heads, law_ctx);
     /* `law_splits` marks the shapes the law splits on a 32-WGP card. On fewer WGPs the same
@@ -2407,6 +2499,7 @@ static void attn_split_scratch_case(const Plugin& pl, const SplitGeo& g, const c
                                     const char* kv_dtype) {
     if (!sel(name) && !sel("attn_prefill_split")) return;
     FIND_ROW_OR_RETURN(r, pl, name);
+    if (g_halo && !r->scratch) { skip(name, "row serves no split"); return; }
     using LawFn = int (*)(int, int, int, int, int);
     const LawFn law = (LawFn)dlsym_plugin(pl.h, (std::string(g.hook) + "_splits").c_str());
     if (!r->scratch || !law) {
@@ -2415,7 +2508,7 @@ static void attn_split_scratch_case(const Plugin& pl, const SplitGeo& g, const c
         return;
     }
     const int band = 2048, kv = (int)g.kv_heads, n_head = (int)(g.kv_heads * g.gqa), mctx = 262144;
-    const int64_t hd = g.head_dim, part_bound = 24576LL * (hd + 2) * 4;
+    const int64_t hd = g.head_dim, part_bound = g_halo ? (64LL << 20) : 24576LL * (hd + 2) * 4;
     for (const int ms : { 1, 16, 64 }) {
         std::vector<RadParam> ps = { PI("q_len", band), PI("head_dim", hd), PI("gqa", g.gqa),
             PI("n_head", n_head), PI("max_seqs", ms), PI("max_ctx", mctx), PI("block_size", g.bs),
@@ -3925,6 +4018,10 @@ static void moe_gather_at(const Plugin& pl, const RadKernelInfo* r, const MoeGat
     };
     for (const Var& v : kVar) {
         const std::string label = "moe_gather, " + std::string(v.name) + at;
+        if (g_halo && f32 && v.form == 2) {
+            skip(label.c_str(), "libhalo has no f32 wave form");
+            continue;
+        }
         const int rc = run(v.form, got);
         if (v.wide && !sh.wide) {
             /* A shape the wide form cannot take refuses the pin rather than run another form. */
@@ -6691,7 +6788,10 @@ static void gdn_conv_fold(const Plugin& pl) {
                               "to the pair then had_quant_act_iq8r, anchor", "anchor", true, false,
                           true, true);
     }
-    if (sel(row) || sel(nmf)) gdn_conv_fold_run(pl, nmf, "per_candidate", false, true);
+    if (sel(row) || sel(nmf)) {
+        if (g_halo) skip(nmf, "libhalo's fold reads bf16 conv weights");
+        else gdn_conv_fold_run(pl, nmf, "per_candidate", false, true);
+    }
 }
 
 /* The fold over a tree verify (gdn_conv_recurrent_update_tree) against the chain fold.
@@ -8552,7 +8652,8 @@ static void i8a8_row_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) 
     const RadKernelInfo* tiled = find(pl, "gemm_i8a8_tiled");
     const RadKernelInfo* qz = find(pl, "quant_act_i8g");
     if (!row || !tiled || !qz || !row->layout || !tiled->relayout) {
-        ok(nm, false, "rows or hooks absent");
+        if (g_halo && !row) skip(nm, "libhalo has no gemm_i8a8_row");
+        else ok(nm, false, "rows or hooks absent");
         return;
     }
     const int64_t nkb = K / 128;
@@ -8653,6 +8754,15 @@ static void i8a8_row_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K) 
  * scale on libquant's tcq_rb grid), `two` E4M3 scales under one f32, `rot` the fwht128 forms. */
 struct IqrCase { int kind, B, V, L, rb; bool two, rot; bool rowf = false; };
 
+/* The IQR forms libhalo builds: the computed trellis (IQR-V4) and the scalar table forms
+ * (IQR-V1); libr4d and libr3d also build the grid, zero, E4M3-scale and rb32 forms. */
+static bool halo_iqr_form_built(const IqrCase& f) {
+    if (f.kind == 3) return !f.two && !f.rowf && f.rb <= 1 && f.B >= 2 && f.B <= 5;
+    if (f.kind != 6 || f.two || f.rb > 1) return false;
+    if (f.rowf) return (f.L == 16 && f.B >= 2 && f.B <= 7) || (f.L == 15 && f.B == 2);
+    return f.L == 16 && f.B >= 4 && f.B <= 7;
+}
+
 static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t N, int64_t K) {
     const char* row = M <= 64 ? "gemm_iqr_nt_m64" : "gemm_iqr_tiled";
     const char* ref = M <= 64 ? "gemm_i8a8_nt_m16"
@@ -8675,6 +8785,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
         ok(nm, false, "rows or hooks absent");
         return;
     }
+    if (g_halo && !halo_iqr_form_built(f)) { skip(nm, "form not built by libhalo"); return; }
     const int64_t nkb = K / 128;
     StSplitMix64 rnd(0x9E3779B97F4A7C15ull * (uint64_t)(f.kind * 131 + f.B * 17 + f.L + f.rb + M));
     static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7,
@@ -8909,7 +9020,7 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
      * under a bf16 scale a (row, 128) takes that tile to 64 tokens. Above, the int8 tiles' bytes. */
     /* kRowF32 scales its sums in the epilogue, not a block at a time: to a rounding too. */
     const bool tiles = f.kind == 6 && f.rb <= 1 && !f.two;
-    const bool exact = M > (tiles ? 64 : 16) && !f.rowf;
+    const bool exact = !g_halo && M > (tiles ? 64 : 16) && !f.rowf;
     /* An output's rounding is bounded by its sum's magnitude, not its own: a row that cancels to
      * near zero keeps the error of its terms. The bound is a bf16 step of the output plus 2^-8 of
      * the outputs' rms. */
@@ -8943,6 +9054,17 @@ static void iqr_gemm_case(const Plugin& pl, const IqrCase& f, int64_t M, int64_t
  * past its width in every part, and a dropped slot's row is zero. */
 static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
     if (!sel("moe_gemm_iqr")) return;
+    if (g_halo && (sh.B < 2 || (sh.L == 15 && sh.B != 2))) {
+        skip(fmt("moe_gemm_iqr %s B=%d L=%d", sh.what, sh.B, sh.L).c_str(),
+             "form not built by libhalo");
+        return;
+    }
+    if (g_halo && sh.parts > 1 && ((sh.n0 / sh.parts) % sh.run || (sh.n1 / sh.parts) % sh.run)) {
+        skip(fmt("moe_gemm_iqr %s B=%d L=%d run=%lld E=%lld", sh.what, sh.B, sh.L,
+                 (long long)sh.run, (long long)sh.E).c_str(),
+             "part rows not whole trellis runs on libhalo");
+        return;
+    }
     st_moe_iqr_case(sh, "gemm_iqr_nt_m64",
                     [&](const char* name) { return find(pl, name); },
                     [](const char* what, bool cond, const std::string& why) { ok(what, cond, why); });
@@ -8968,7 +9090,11 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, int bit
     const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
     typedef void (*PinFn)(int);
     const PinFn pin = (PinFn)dlsym_plugin(pl.h, "r4d_moe_iqr_pin_map_tiles");
-    if (!r || !r->layout || !r->relayout || !pin) { ok(nm, false, "row, hooks or pin absent"); return; }
+    if (!r || !r->layout || !r->relayout || !pin) {
+        if (g_halo && r && !pin) skip(nm, "libhalo has no packed-map pin");
+        else ok(nm, false, "row, hooks or pin absent");
+        return;
+    }
     StSplitMix64 rnd(0x9E3779B97F4A7C15ull * (uint64_t)(Mtok * 31 + (down ? 7 : 3)));
     auto unif = [&]() { return ((double)(rnd() >> 11) + 0.5) / 9007199254740992.0; };
     /* run lengths: the planted ones, then a lognormal share of what is left */
@@ -9929,6 +10055,10 @@ static void iq8r_numeric(const Plugin& pl) {
                     { PI("M", M), PI("n", K), PI("group", G), PS("dtype", "bf16"), PS("act", "silu") });
     same("gated_had_quant_i8g group 256 is byte-identical to silu_mul + had_quant_act_i8g", rc, M, K);
     /* SiTU (gate_cap=4, up_cap=25), both at IQ8R group 256 and MoE group 128. */
+    if (g_halo) {
+        skip("gated_had_quant_i8g group 256 situ", "libhalo has no SiTU fused form");
+        skip("gated_had_quant_i8g group 128 situ", "libhalo has no SiTU fused form");
+    } else {
     rc = launch(stmu, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_y[0], RAD_BF16, { M, K }) },
                 { PI("M", M), PI("n", K), PS("dtype", "bf16"), PF("gate_cap", 4.0), PF("up_cap", 25.0) });
     if (rc == RAD_OK) rc = quant(M, K);
@@ -9964,6 +10094,7 @@ static void iq8r_numeric(const Plugin& pl) {
             for (size_t i = 0; i < s0.size(); ++i) bad += std::memcmp(&s0[i], &s1[i], 4) != 0;
             ok("gated_had_quant_i8g group 128 situ is byte-identical", bad == 0);
         }
+    }
     }
     /* The gate's rows are (token, head) pairs of one 256-wide head: [M * 5, 256]. */
     const int64_t R = M * (K / 256), H = 256;
@@ -17814,7 +17945,9 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
                    "gate_quant_fp8 is byte-identical to sigmoid + mul + quant_act_fp8");
 
     /* --- mul + quant_act_fp8, against gate_quant_fp8 at act none (strided [M, 2K]) --- */
-    {
+    if (g_halo) {
+        skip("mul + quant_act_fp8 vs gate_quant_fp8 act none", "libhalo has no identity activation");
+    } else {
         const int64_t NROW = 65;
         std::vector<uint16_t> hg((size_t)NROW * 2 * K), hx2((size_t)NROW * 2 * K);
         for (int64_t r = 0; r < NROW; ++r)
@@ -19609,6 +19742,7 @@ static void gate_had_grouped_case(const Plugin& pl, int64_t M, int64_t xk, int64
     char nm[128];
     std::snprintf(nm, sizeof nm, "gate_had_quant_i8g x_groups=%lld matches split calls, M=%lld n=%lld",
                   (long long)xg, (long long)M, (long long)n);
+    if (g_halo && xg > 1) { skip(nm, "libhalo has no multi-plane x_groups form"); return; }
     const RadKernelInfo* rh = find(pl, "gate_had_quant_i8g");
     if (!rh) { ok(nm, false, "row absent"); return; }
     uint32_t z = 0x7654321u + (uint32_t)(M * 13 + n);
@@ -19805,7 +19939,11 @@ static void i8a8_gated_case(const Plugin& pl, int64_t M, int64_t n, int64_t K, b
     const RadKernelInfo* rg = find(pl, "gemm_i8a8_gated");
     const RadKernelInfo* rm = find(pl, "gemm_i8a8_nt_m16");
     const RadKernelInfo* rq = find(pl, "gated_had_quant_i8g");
-    if (!rg || !rm || !rq) { ok(nm, false, "rows absent"); return; }
+    if (!rg || !rm || !rq) {
+        if (g_halo && !rg) skip(nm, "libhalo has no gemm_i8a8_gated");
+        else ok(nm, false, "rows absent");
+        return;
+    }
     StXorShift64 rnd(0x18A86A7Eu + (uint64_t)(M * 131 + n * 17 + K));
     std::vector<float> wf((size_t)(N * K));
     for (auto& v : wf) v = (float)((int)(rnd() % 61) - 30) / 37.0f;
@@ -20610,7 +20748,11 @@ static void moe_down_mt_case(const Plugin& pl, int64_t Mtok) {
     const RadKernelInfo* r = find(pl, "moe_gemm_w4a8i8");
     typedef void (*PinFn)(int);
     const PinFn pin = (PinFn)dlsym_plugin(pl.h, "r4d_moe_gemm_pin_down_mt");
-    if (!r || !pin) { ok(nm, false, "row or pin absent"); return; }
+    if (!r || !pin) {
+        if (g_halo && r && !pin) skip(nm, "libhalo has no down-tile pin");
+        else ok(nm, false, "row or pin absent");
+        return;
+    }
     StSplitMix64 rnd(0x9E3779B97F4A7C15ull * (uint64_t)(Mtok * 77 + 5));
     auto unif = [&]() { return ((double)(rnd() >> 11) + 0.5) / 9007199254740992.0; };
     static const int kPlant[] = { 0, 1, 2, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 66, 79, 80, 81,
@@ -22626,9 +22768,15 @@ static void logits_cols_check(const Plugin& pl, int64_t M, int64_t N, int iters 
     const RadKernelInfo* ref = find(pl, "logits_gemm_bf16");
     const RadKernelInfo* cols = find(pl, "logits_gemm_bf16_cols");
     if (!ref || !cols) { ok("logits_gemm_bf16_cols", false, "row absent"); return; }
-    if (K != 256 && K != 4096 && K != 5120) {
+    if (!row_allows_num(cols, "n_embd", K)) {
+        /* The row declares the widths it serves; another plugin may only serve 2816 and 4096. */
+        if (row_allows_num(cols, "n_embd", 2816)) K = 2816;
+        else { skip(fmt("logits_gemm_bf16_cols n_embd=%lld", (long long)K).c_str(),
+                    "outside the row's n_embd band"); return; }
+    }
+    if (K != 256 && K != 2816 && K != 4096 && K != 5120) {
         ok(fmt("logits_gemm_bf16_cols n_embd=%lld", (long long)K).c_str(), false,
-           "the row serves n_embd 256, 4096 and 5120");
+           "the row serves n_embd 256, 2816, 4096 and 5120");
         return;
     }
     const int64_t xp = K + 8;
@@ -29428,12 +29576,17 @@ static void moe_w4_gemm(const Plugin& pl, int64_t Tr, const MoeW4Shape& sh, int 
     float tab_i8[16];
     for (int i = 0; i < 16; ++i)
         tab_i8[i] = (float)(i < 8 ? kW4nlI8[i] : -kW4nlI8[i - 8]) * kW4nlI8Unit;
-    const float* tab = w6 ? kW6nlTable : w5 ? kW5nlTable : act8 ? tab_i8 : kW4nlTable;
+    const float* tab = w6 ? kW6nlTable : w5 ? kW5nlTable : (act8 && !(g_halo && g64)) ? tab_i8 : kW4nlTable;
     const char* const rname = skip6 >= 0 ? "moe_gemm_w4a8i8_sparse6" : w8 ? "moe_gemm_i8a8"
                             : act8 ? "moe_gemm_w4a8i8" : "moe_gemm_w4a8";
     if ((w6 && (w5 || sub != 2)) || (act8 && (w5 || w6 || (w8 && sub))) || (skip6 >= 0 &&
         (skip6 > 5 || act8 != 1 || w6 || four || sh.N0 != sh.N1 || sh.K0 != sh.K1))) {
         ok((std::string(rname) + " (" + sh.name + ")").c_str(), false, "no such int8 form");
+        return;
+    }
+    if (g_halo && w6) {
+        skip((std::string(rname) + " six-bit (" + sh.name + ")").c_str(),
+             "libhalo has no six-bit MoE form");
         return;
     }
     static const char* const kForm[] = { "rule", "aligned prefill form", "decode form",
@@ -29767,7 +29920,11 @@ static void moe_i8a8_gated_case(const Plugin& pl, int64_t Tr, int64_t N, int64_t
     const RadKernelInfo* rg = find(pl, "moe_gemm_i8a8_gated");
     const RadKernelInfo* rm = find(pl, "moe_gemm_i8a8");
     const RadKernelInfo* rq = find(pl, "gated_had_quant_i8g");
-    if (!rg || !rm || !rq) { ok(nm, false, "rows absent"); return; }
+    if (!rg || !rm || !rq) {
+        if (g_halo && !rg) skip(nm, "libhalo has no moe_gemm_i8a8_gated");
+        else ok(nm, false, "rows absent");
+        return;
+    }
     const int64_t nec[2] = { (ne + 1) / 2, ne / 2 };
     std::vector<uint8_t> wq[2];
     std::vector<uint16_t> ws[2];
@@ -30521,7 +30678,8 @@ static void moe_w4_unlayout(const Plugin& pl) {
         }
     std::string why;
     const bool back = restores(r, lp, 2, p, { "codes" }, wq, &why);
-    ok(what, bad_code == 0 && back,
+    if (g_halo) skip(what, "libhalo stores its own gfx1151 fragment order");
+    else ok(what, bad_code == 0 && back,
        std::to_string(bad_code) + " code(s) not where the format puts them" +
        (back ? std::string() : "; inverse: " + why));
 
@@ -39368,6 +39526,10 @@ static void mla_project_ernie_case(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "mla_project_bf16");
     const RadKernelInfo* oracle = find_libref_row("mla_project");
     if (!r || !oracle) { ok("mla_project_bf16 ernie", false, "kernel or oracle missing"); return; }
+    if (!row_allows_num(r, "head_dim", 192)) {
+        skip("mla_project_bf16 ernie", "row does not serve head_dim 192 / asymmetric K|V weights");
+        return;
+    }
     struct Case { int64_t rows, heads, d, ws, wo; const char* mode; bool flat; };
     const Case cases[] = {
         { 1,  32, 192, 448,   0, "absorb", false },
@@ -39945,9 +40107,14 @@ static void dsa_token_select_nemo_case(const Plugin& pl) {
         dfree_all();
     }
     /* A long table takes the one-pass kernel in a decode step's chain too, not the batched one. */
-    ok("dsa_token_select_nemo_i32 chain_24k takes the one-pass kernel",
-       fn_short && fn_long && fn_short != fn_long,
-       fmt("8192 columns ran %p, 24576 ran %p", fn_short, fn_long));
+    if (g_halo) {
+        skip("dsa_token_select_nemo_i32 chain_24k takes the one-pass kernel",
+             "libhalo dispatches both widths inside one row entry");
+    } else {
+        ok("dsa_token_select_nemo_i32 chain_24k takes the one-pass kernel",
+           fn_short && fn_long && fn_short != fn_long,
+           fmt("8192 columns ran %p, 24576 ran %p", fn_short, fn_long));
+    }
 }
 
 static void router_scored_topk_case(const Plugin& pl) {

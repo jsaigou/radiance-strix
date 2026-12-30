@@ -79,6 +79,17 @@ extern "C" int64_t halo_rad_attn_prefill_h256_i8_scratch(const RadArgs* a) {
 }
 #define P_SPLIT(a, r) halo_prefill_split_setup<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>((a), (r))
 
+/* The split law and the last launch's segment count, for r4d_selftest's split cases (the arch's
+ * test hooks, not plugin entries). */
+extern "C" int halo_attn_prefill_h256_gqa6_splits(int q_len, int total_q, int num_seqs,
+                                                  int kv_heads, int max_ctx) {
+    return halo_prefill_splits_hook<P_NWARPS, P_TILE, A_HEAD_DIM, A_GQA>(
+        q_len, total_q, num_seqs, kv_heads, max_ctx);
+}
+extern "C" int halo_attn_prefill_h256_gqa6_last_splits(void) {
+    return g_halo_prefill_last_splits;
+}
+
 extern "C" int halo_attn_prefill_h256_gqa6_fp8kv(const HaloArgs* a, hipStream_t s) {
     return prefill_launch<0>(a, s);
 }

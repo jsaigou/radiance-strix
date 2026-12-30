@@ -360,6 +360,19 @@ void halo_attn_decode_body(const HaloArgs& a, int splits)
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
                         sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
                     }
+                    /* A union page's mask word says which of its tokens any row attends to. A
+                     * slot no row attends is left unread (-inf score, p = 0); its scale may be
+                     * poison from an unwritten tail slot, so zero it here: 0 * NaN would still
+                     * reach the WMMA and turn every row of the group into NaN. */
+                    if constexpr (UNION) {
+                        const uint32_t mw = a.umask[(size_t)seq * a.max_blocks + (kk / BS)];
+                        const uint32_t tok = (uint32_t)(kk % BS);
+                        bool any = false;
+#pragma unroll
+                        for (int r = 0; r < 8; ++r)
+                            if (((mw >> (4 * r)) & 15u) > tok) { any = true; break; }
+                        if (!any) sc[j] = 0;
+                    }
                 }
                 if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
                 else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }

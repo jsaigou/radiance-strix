@@ -1236,12 +1236,16 @@ extern "C" int halo_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s)
         if (!halo_contig(oq)) return HALO_NO(RAD_E_STRIDE);
     }
 
-    /* The window as in gdn_conv_update: max_query_len = state_len_max - (width - 2), and it must
-     * fit RU_CVT, since the fold holds the tokens in registers. */
+    /* The conv cache holds up to mql = state_len_max - (width - 2) tokens per sequence, while
+     * the fold's register window holds at most RU_CVT. A deployment with a deeper cache (e.g.
+     * --spec-ngram 8, state_len_max = 11, mql = 9) still runs the fold on steps whose q_len fits
+     * RU_CVT; only q_len > limit (or an omitted q_len with mql > limit) is unsupported. */
     if (halo_geti_or(a, "conv_width", 0) != HALO_GDN_CONV_W) return HALO_NO(RAD_E_UNSUPPORTED);
     const long long mql = cst->shape[2] - (HALO_GDN_CONV_W - 2);
+    const long long q_len = halo_geti_or(a, "q_len", 0);
     if (mql < 1) return HALO_NO(RAD_E_SHAPE);
-    if (mql > RU_CVT) return HALO_NO(RAD_E_UNSUPPORTED);
+    const long long eff = (q_len > 0 && q_len < mql) ? q_len : mql;
+    if (eff > RU_CVT) return HALO_NO(RAD_E_UNSUPPORTED);
 
     /* The recurrent half's checks, as in halo_rad_gdn_recurrent_update. */
     const int anc = ru_state_form(a);
